@@ -10,88 +10,83 @@
 
 #include "config.h"
 
+// Copy string and always terminate it
+static void copyStr(char * dst, size_t size, const char * src) {
+  snprintf(dst, size, "%s", src ? src : "");
+}
+
 Configuration::Configuration() {
-  snprintf(myConf.SSID, MAX_STRING_LEN, "\0");
-  snprintf(myConf.PWD, MAX_STRING_LEN, "\0");
-  snprintf(myConf.mqttServer, MAX_DNS_LEN, NO_SERVER);
-  snprintf(myConf.timeServer, MAX_DNS_LEN, "time.google.com");
-  snprintf(myConf.mqttUser, MAX_STRING_LEN, "\0");
-  snprintf(myConf.mqttPwd, MAX_STRING_LEN, "\0");
-  myConf.mqttPort = 1883;
-  myConf.colorOrder = RGB;
+  makeDefault();
 }
 
 void Configuration::init() {
-  // Load the MDNS name from eeprom
-  EEPROM.begin(EEPROM_SIZE);
   static_assert(EEPROM_SIZE <= 512, "Max eeprom size is 512");
+  EEPROM.begin(EEPROM_SIZE);
 }
 
 void Configuration::makeDefault(bool resetName) {
   // We can do a reset but keep the name
-  if (resetName) {
-    snprintf(myConf.name, MAX_STRING_LEN, "clockTwo");
-  }
-  snprintf(myConf.SSID, MAX_STRING_LEN, "\0");
-  snprintf(myConf.PWD, MAX_STRING_LEN, "\0");
-  snprintf(myConf.mqttServer, MAX_DNS_LEN, "-");
-  snprintf(myConf.timeServer, MAX_DNS_LEN, "time.google.com");
-  snprintf(myConf.mqttUser, MAX_STRING_LEN, "\0");
-  snprintf(myConf.mqttPwd, MAX_STRING_LEN, "\0");
+  if (resetName) copyStr(myConf.name, sizeof(myConf.name), "clockTwo");
+  myConf.SSID[0] = '\0';
+  myConf.PWD[0] = '\0';
+  copyStr(myConf.mqttServer, sizeof(myConf.mqttServer), NO_SERVER);
+  copyStr(myConf.timeServer, sizeof(myConf.timeServer), "time.google.com");
+  myConf.mqttUser[0] = '\0';
+  myConf.mqttPwd[0] = '\0';
   myConf.mqttPort = 1883;
   myConf.brightness = 64;
-  myConf.fgColor = CRGB(100,100,100);
-  myConf.bgColor = CRGB(0,0,0);
-  myConf.nightColor = CRGB(5,5,5);
+  myConf.fgColor = CRGB(100, 100, 100);
+  myConf.bgColor = CRGB(0, 0, 0);
+  myConf.nightColor = CRGB(5, 5, 5);
   myConf.secondsNightStart = 0;
   myConf.secondsNightStop = 6*60*60;
-  myConf.colorOrder = RGB;
-
-  myConf.valid = 0x1234;
+  myConf.colorOrder = ORDER_VALUE_RGB;
+  myConf.valid = CONFIG_VALID_MAGIC;
 }
 
-
 void Configuration::load() {
-  uint32_t address = NAME_START_ADDRESS;
-  EEPROM.get(address, myConf);
-  address += sizeof(myConf);
-  if (myConf.valid != 0x1234) {
+  EEPROM.get(NAME_START_ADDRESS, myConf);
+  if (myConf.valid != CONFIG_VALID_MAGIC) {
     Serial.printf("\nConfig not valid, making default\n");
     makeDefault();
     store();
   }
+  // Never trust flash content to be terminated
+  myConf.name[sizeof(myConf.name) - 1] = '\0';
+  myConf.SSID[sizeof(myConf.SSID) - 1] = '\0';
+  myConf.PWD[sizeof(myConf.PWD) - 1] = '\0';
+  myConf.mqttServer[sizeof(myConf.mqttServer) - 1] = '\0';
+  myConf.timeServer[sizeof(myConf.timeServer) - 1] = '\0';
+  myConf.mqttUser[sizeof(myConf.mqttUser) - 1] = '\0';
+  myConf.mqttPwd[sizeof(myConf.mqttPwd) - 1] = '\0';
 }
 
 void Configuration::store() {
-  myConf.valid = 0x1234;
-  uint32_t address = NAME_START_ADDRESS;
-  EEPROM.put(address, myConf);
-  address += sizeof(myConf);
+  myConf.valid = CONFIG_VALID_MAGIC;
+  EEPROM.put(NAME_START_ADDRESS, myConf);
   EEPROM.commit();
 }
 
-
-void Configuration::setMQTTServer(char * serverAddress, uint16_t port, char * user, char * pwd) {
-  snprintf(myConf.mqttServer, MAX_DNS_LEN, serverAddress);
-  snprintf(myConf.mqttUser, MAX_STRING_LEN, user);
-  snprintf(myConf.mqttPwd, MAX_STRING_LEN, pwd);
-  myConf.mqttPort = port; 
+void Configuration::setMQTTServer(const char * serverAddress, uint16_t port, const char * user, const char * pwd) {
+  copyStr(myConf.mqttServer, sizeof(myConf.mqttServer), serverAddress);
+  copyStr(myConf.mqttUser, sizeof(myConf.mqttUser), user);
+  copyStr(myConf.mqttPwd, sizeof(myConf.mqttPwd), pwd);
+  myConf.mqttPort = port;
   store();
 }
 
-
-void Configuration::setTimeServerAddress(char * serverAddress) {
-  snprintf(myConf.timeServer, MAX_DNS_LEN, serverAddress);
+void Configuration::setTimeServerAddress(const char * serverAddress) {
+  copyStr(myConf.timeServer, sizeof(myConf.timeServer), serverAddress);
   store();
 }
 
-void Configuration::setName(char * newName) {
-  snprintf(myConf.name, MAX_STRING_LEN, newName);
+void Configuration::setName(const char * newName) {
+  copyStr(myConf.name, sizeof(myConf.name), newName);
   store();
 }
 
-void Configuration::setNetwork(char * ssid, char * pwd) { 
-  snprintf(myConf.SSID, MAX_NETWORK_LEN, ssid);
-  snprintf(myConf.PWD, MAX_PWD_LEN, pwd);
+void Configuration::setNetwork(const char * ssid, const char * pwd) {
+  copyStr(myConf.SSID, sizeof(myConf.SSID), ssid);
+  copyStr(myConf.PWD, sizeof(myConf.PWD), pwd);
   store();
 }

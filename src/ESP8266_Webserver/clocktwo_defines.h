@@ -1,15 +1,9 @@
+#ifndef CLOCKTWO_DEFINES_h
+#define CLOCKTWO_DEFINES_h
 
-#define TIME_MINUTE_START 15
-#define TIME_HOUR_START 20
+#include <Arduino.h>
 
-#define NIGHT_MINUTE_START 23
-#define NIGHT_HOUR_START 23
-#define NIGHT_MINUTE_STOP 25
-#define NIGHT_HOUR_STOP 5
 
-#define COLOR_RED 255
-#define COLOR_GREEN 255
-#define COLOR_BLUE 255
 
 #define ROW    0
 #define COL    1
@@ -149,7 +143,7 @@
 #define NUM_LEDS_COL 10
 
 
-int timeArray[24][3] = {
+static const uint8_t timeArray[24][3] = {
                         {ES_ROW, ES_COL, ES_LENGTH},
                         {IST_ROW, IST_COL, IST_LENGTH},
                         {FUENF_MINUTE_ROW, FUENF_MINUTE_COL, FUENF_MINUTE_LENGTH},
@@ -175,3 +169,5 @@ int timeArray[24][3] = {
                         {VIERTEL_MINUTE_ROW, VIERTEL_MINUTE_COL, VIERTEL_MINUTE_LENGTH},
                         {EIN_HOUR_ROW, EIN_HOUR_COL, EIN_HOUR_LENGTH},
                        };
+
+#endif
