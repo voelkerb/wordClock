@@ -11,140 +11,108 @@
 #ifndef TIME_HANDLING_h
 #define TIME_HANDLING_h
 
-#if (ARDUINO >= 100)
-#include "Arduino.h"
-#else
-#include "WProgram.h"
-#endif
-
-#include <time.h> 
-// Datetime object
-#include <RTClib.h> 
+#include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <WiFiUdp.h>
+// Datetime object
+#include <RTClib.h>
 
 #include "DS3231_RTC.h"
 
 #define _MAX_TIME_STR_LENGTH 42
 // NTP time stamp is in the first 48 bytes
-#define PACKET_SIZE_NTP 48 
+#define PACKET_SIZE_NTP 48
 
 // Update interval to get new NTP time
 #define NTP_UPDATE_INTV 120000
-// Try NTP only if we have not tried last 5s
+// Minimum time between two NTP tries
 #define NTP_TRY_INTV 30000
+// Time to wait for an NTP answer
+#define NTP_TIMEOUT 2000
 
 struct DST {
   bool active;
-  uint8_t startdayOfWeek;
+  uint8_t startdayOfWeek; // 0 or 7 = sunday
   uint8_t startMon;
-  uint8_t startAfterDay;
+  uint8_t startAfterDay;  // first startdayOfWeek on or after this day
   uint8_t stopdayOfWeek;
   uint8_t stopMon;
   uint8_t stopAfterDay;
-  uint32_t seconds;
-} ;
-
+  uint32_t seconds;       // shift of the daylight saving time
+};
 
 struct Timestamp {
   uint32_t seconds;
   uint32_t milliSeconds;
-} ;
+};
 
 class TimeHandler {
-
   public:
-    // Constructor
-    TimeHandler(char * ntpServerName, int locationOffset, 
-                Rtc * rtc=NULL, // optional rtc 
-                void (*log)(const char* _log, ...) = NULL, 
-                void (*ntpSyncCB)(void)=NULL, // optional ntp sync callback
-                DST dst={ true, 7, 3, 25, 7, 10, 25, 3600} ); // optional Daylight saving time struct. Default: Germany
+    // Default DST: Germany (last sunday of march to last sunday of october, 01:00 UTC)
+    TimeHandler(const char * ntpServerName, int locationOffset,
+                Rtc * rtc = NULL,
+                void (*ntpSyncCB)(void) = NULL,
+                DST dst = {true, 7, 3, 25, 7, 10, 25, 3600});
 
-    // Function to call if NTP should be updated
-    // If wait is false, the update is performed in a background task
+    // Set the time given in local time (incl. daylight saving time)
     void setTime(DateTime dt);
+    // Blocking NTP request, returns true on success
     bool updateNTPTime();
 
-    // Various function to time to string with milliseconds support
-    char * timeStr(bool shortForm=false);
-    char * timeStr(Timestamp ts, bool shortForm=false);
-    char * timeStr(unsigned long s, unsigned long ms, bool shortForm=false);
-    char * timeStr(DateTime dt, unsigned long ms, bool shortForm=false);
-
-    // Get a string of unix timestamp "<unix_seconds>.<ms>"
-    char * timestampStr(bool shortForm=false);
-    char * timestampStr(Timestamp, bool shortForm=false);
-    char * timestampStr(unsigned long s, unsigned long ms, bool shortForm=false);
+    // Local time as string, e.g. "03/25 12:34:56" or "03/25/2022 12:34:56.123"
+    char * timeStr(bool shortForm = false);
 
     Timestamp timestamp();
+    // Local time incl. daylight saving
     DateTime datetime();
-
-    // get current seconds
-    unsigned long utc_seconds();
-    // get current milliseconds
-    unsigned long milliseconds();
-    // update _currentMilliseconds and _currentSeconds
+    // UTC seconds since 1970
+    uint32_t utc_seconds();
+    // Update current time from NTP/RTC/internal clock
     void update();
-    // if ntp time is valid
+    // If the current time looks plausible
     bool valid();
-    DateTime timeZoneDST(unsigned long s);
-    bool networkConnected;
+    DateTime timeZoneDST(uint32_t utcSeconds);
 
-    
+    bool networkConnected = false;
+
   private:
-    // RTC object, which is updated and synced by this class
-    Rtc * _rtc; // Rtc object 
-    
-    int _dow(int y, int m, int d);
-
-    // Updates ntp time, makes sanity check and updates rtc
-    bool _updateNTPTime();
-
-    // Try to get accurate time over NTP
-    bool _getTimeNTP();
-
-    // Millis at which the last ntp try happened
-    unsigned long _lastNTPTry;
-    // Time string stored, used by the tostring methods
-    char _timeString[_MAX_TIME_STR_LENGTH];
-    char _timeStampStr[_MAX_TIME_STR_LENGTH];
-    // IP address the time server is resolved to
-    IPAddress _timeServerIP;
-    // Use NTP server with hopefully a small ping
-    char* _ntpServerName;
-    // local port to listen for UDP packets
-    unsigned int _localNTPPort;
-    // buffer to hold incoming and outgoing udp data
-    byte _ntpBuffer[PACKET_SIZE_NTP]; 
-    // A UDP instance to let us send and receive packets over UDP
-    WiFiUDP _udpNtp;
-    // Offset of device location to standard time (utc?)
+    Rtc * _rtc;
+    const char * _ntpServerName;
     int _locationOffset;
-    // The internal clock ms at which the last ntp ready was valid
-    unsigned long _ntpValidMillis;
-    // The last valid ntp seconds TODO: is this utc? or 0 Time
-    // unsigned long _ntpEpochSeconds;
-    // The last valid ntp milliseconds
-    // unsigned long _ntpMilliseconds;
-
-    Timestamp _currentTime;
-    Timestamp _ntpTime;
-
-    // NOTE: In order to be accurate and to represent the current time, 
-    // the update() or timeStr() method must be called
-    // The current time in seconds (not localtime but the same timezone as ntp)
-    // unsigned long _currentSeconds;
-    // The current milliseconds
-    // unsigned long _currentMilliseconds;
     DST _dst;
-    uint32_t _tsD1;
-    uint32_t _tsD2;
+    WiFiUDP _udpNtp;
+    bool _udpBegun = false;
+    byte _ntpBuffer[PACKET_SIZE_NTP];
+    char _timeString[_MAX_TIME_STR_LENGTH];
 
-    void (*_log)(const char* _log, ...);
+    // Internal clock: _ntpTime is valid at the millis() value _ntpValidMillis
+    Timestamp _ntpTime;
+    unsigned long _ntpValidMillis = 0;
+    Timestamp _currentTime;
+    bool _begun = false;
 
-    // A callback to be called if external on sync stuff is required
+    bool _synced = false;
+    unsigned long _lastNTPSync = 0;
+    unsigned long _lastNTPTry = 0;
+    bool _triedNTP = false;
+    bool _syncedNow = false;
+
+    // Daylight saving boundaries (UTC) for _dstYear
+    int _dstYear = 0;
+    uint32_t _tsD1 = 0;
+    uint32_t _tsD2 = 0;
+
     void (*_ntpSyncCB)(void);
+
+    void _begin();
+    void _advanceInternalClock();
+    void _ensureDST(uint32_t utcSeconds);
+    bool _inDST(uint32_t utcSeconds);
+    uint32_t _localToUtc(uint32_t localSeconds);
+    uint32_t _dstBoundary(int year, uint8_t month, uint8_t afterDay, uint8_t dayOfWeek);
+    int _dow(int y, int m, int d);
+    bool _plausible(uint32_t utcSeconds);
+    bool _getTimeNTP();
 };
 
 #endif

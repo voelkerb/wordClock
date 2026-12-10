@@ -11,325 +11,244 @@
 #include "timeHandling.h"
 
 // _________________________________________________________________________
-TimeHandler::TimeHandler(char * ntpServerName, int locationOffset, Rtc * rtc, void (*log)(const char* _log, ...), void (*ntpSyncCB)(void), DST dst) {
-   _rtc = rtc; 
+TimeHandler::TimeHandler(const char * ntpServerName, int locationOffset, Rtc * rtc, void (*ntpSyncCB)(void), DST dst) {
+  _rtc = rtc;
   _ntpServerName = ntpServerName;
   _locationOffset = locationOffset;
-  _localNTPPort = 2390;
-  _ntpValidMillis = 0;
-  // _ntpEpochSeconds = 0;
-  // _ntpMilliseconds = 0;
-  // _currentSeconds = 0;
-  // _currentMilliseconds = 0;
-  _currentTime.seconds = 0;
-  _currentTime.milliSeconds = 0;
-  _ntpTime.seconds = 1649683456;
-  _ntpTime.milliSeconds = 0;
-  _lastNTPTry = millis();
   _ntpSyncCB = ntpSyncCB;
   _dst = dst;
-  _log = log;
+  _ntpTime = {0, 0};
+  _currentTime = {0, 0};
+  _timeString[0] = '\0';
 }
 
+// _________________________________________________________________________
+void TimeHandler::_begin() {
+  if (_begun) return;
+  _begun = true;
+  // Without any other source, start at compile time (local time)
+  uint32_t compiled = DateTime(F(__DATE__), F(__TIME__)).unixtime();
+  _ntpTime.seconds = _localToUtc(compiled);
+  _ntpTime.milliSeconds = 0;
+  _ntpValidMillis = millis();
+}
 
 // _________________________________________________________________________
-unsigned long TimeHandler::utc_seconds() {
+uint32_t TimeHandler::utc_seconds() {
   update();
-  // return _currentSeconds;
   return _currentTime.seconds;
-}
-
-// _________________________________________________________________________
-unsigned long TimeHandler::milliseconds() {
-  update();
-  // return _currentMilliseconds;
-  return _currentTime.milliSeconds;
 }
 
 // _________________________________________________________________________
 Timestamp TimeHandler::timestamp() {
   update();
-  // _currentTime.seconds = _currentSeconds;
-  // _currentTime.milliSeconds = _currentMilliseconds;
   return _currentTime;
 }
 
 // _________________________________________________________________________
 DateTime TimeHandler::datetime() {
   update();
-  // _currentTime.seconds = _currentSeconds;
-  // _currentTime.milliSeconds = _currentMilliseconds;
   return timeZoneDST(_currentTime.seconds);
 }
 
-
 // _________________________________________________________________________
 bool TimeHandler::updateNTPTime() {
-  // NOTE: can anything bad happen if we do this multiple times?
-  _udpNtp.begin(_localNTPPort);
+  _begin();
+  _lastNTPTry = millis();
+  _triedNTP = true;
+  if (!_getTimeNTP()) return false;
+  _lastNTPSync = millis();
+  _synced = true;
+  _advanceInternalClock();
 
-  return _updateNTPTime();
+  // If we have an rtc connected update it
+  if (_rtc != NULL && _rtc->connected) {
+    DateTime dt = timeZoneDST(_currentTime.seconds);
+    Serial.printf("Updating RTC with time: %s\n", _rtc->timeStr(dt));
+    _rtc->setTime(dt);
+  }
+  _syncedNow = true;
+  return true;
 }
 
 // _________________________________________________________________________
 void TimeHandler::setTime(DateTime dt) {
+  _begin();
+  uint32_t utc = _localToUtc(dt.unixtime());
+  _ntpTime.seconds = utc;
+  _ntpTime.milliSeconds = 0;
+  _ntpValidMillis = millis();
+  _currentTime = _ntpTime;
+  if (_rtc != NULL && _rtc->connected) _rtc->setTime(dt);
+}
 
-  int startDay = _dst.startAfterDay + (7 + _dst.startdayOfWeek - _dow(dt.year(), _dst.startMon, _dst.startAfterDay))%7;
-  int stopDay = _dst.startAfterDay + (7 + _dst.stopdayOfWeek - _dow(dt.year(), _dst.stopMon, _dst.stopAfterDay))%7;
-  _tsD1 = DateTime(dt.year(), _dst.startMon, startDay, 1, 0, 0).unixtime();
-  _tsD2 = DateTime(dt.year(), _dst.stopMon, stopDay, 1, 0, 0).unixtime();
-
-  _currentTime.seconds = dt.unixtime() - _locationOffset;
-  if (dt >= _tsD1 && dt <= _tsD2) {
-    _currentTime.seconds -= _dst.seconds;
-  }
-
-  Serial.printf("unix String: %lu\n", dt.unixtime());
-  _rtc->setTime(dt);
-  _rtc->update();
+// _________________________________________________________________________
+// Move the reference point of the internal clock to now, avoids millis() overflow issues
+void TimeHandler::_advanceInternalClock() {
+  unsigned long now = millis();
+  uint32_t total = _ntpTime.milliSeconds + (uint32_t)(now - _ntpValidMillis);
+  _ntpTime.seconds += total / 1000;
+  _ntpTime.milliSeconds = total % 1000;
+  _ntpValidMillis = now;
+  _currentTime = _ntpTime;
 }
 
 // _________________________________________________________________________
 void TimeHandler::update() {
-  bool ntpUpdate = false;
-  uint32_t delta = millis()-_ntpValidMillis;
-  if (delta > NTP_UPDATE_INTV && millis()-_lastNTPTry > NTP_TRY_INTV) {
-    _lastNTPTry = millis();
-    if (networkConnected) {
-      // TODO Uncomment, this is jut a try
-      ntpUpdate = updateNTPTime();
-      delta = millis()-_ntpValidMillis;
+  _begin();
+  bool ntpDue = networkConnected && strlen(_ntpServerName) >= 3 &&
+                (!_synced || (millis() - _lastNTPSync) > NTP_UPDATE_INTV) &&
+                (!_triedNTP || (millis() - _lastNTPTry) > NTP_TRY_INTV);
+  if (ntpDue) updateNTPTime();
+
+  _advanceInternalClock();
+  if (_rtc != NULL && _rtc->connected) {
+    DateTime rtcNow = _rtc->update();
+    // The RTC holds local time. Ignore it as long as it has never been read
+    if (rtcNow.unixtime() > 0) {
+      _currentTime.milliSeconds = 0;
+      _currentTime.seconds = _localToUtc(rtcNow.unixtime());
     }
   }
-  bool useRtc = (_rtc != NULL && _rtc->connected);
-  if (ntpUpdate || !useRtc) {
-    _currentTime.milliSeconds = _ntpTime.milliSeconds + delta%1000;
-    _currentTime.seconds = _ntpTime.seconds + delta/1000 + _currentTime.milliSeconds/1000;
-    _currentTime.milliSeconds = _currentTime.milliSeconds%1000;
-  } else if (useRtc) {
-    _rtc->update();
-    _currentTime.milliSeconds = 0;
-    _currentTime.seconds = _rtc->_now.unixtime() - _locationOffset;
-    if (_rtc->_now >= _tsD1 && _rtc->_now <= _tsD2) {
-      _currentTime.seconds -= _dst.seconds;
-    }
-  }
-}
 
-
-// _________________________________________________________________________
-bool TimeHandler::_updateNTPTime() {
-  if (strlen(_ntpServerName) < 3) return false;
-  bool success = _getTimeNTP();
-  
-  uint32_t delta = millis()-_ntpValidMillis;
-  _currentTime.milliSeconds = _ntpTime.milliSeconds + delta%1000;
-  _currentTime.seconds = _ntpTime.seconds + delta/1000 + _currentTime.milliSeconds/1000;
-  _currentTime.milliSeconds = _currentTime.milliSeconds%1000;
-
-  DateTime ntpTime(_currentTime.seconds + _locationOffset);
-
-  // Make sanity check here.
-  if (ntpTime.year() < 2018 || ntpTime.year() > 2100 || ntpTime.month() > 12 || ntpTime.day() > 31) {
-    success = false;
-  }
-  // Only on success do sth with the time
-  if (success) {
-    // No messing with time while updating, log function calls this here
-    if (_log) Serial.printf("Success NTP Time\n");
-    // Calculate new boundaries for DST
-    // TODO: Is this correct?
-    int startDay = _dst.startAfterDay + (7 + _dst.startdayOfWeek - _dow(ntpTime.year(), _dst.startMon, _dst.startAfterDay))%7;
-    int stopDay = _dst.startAfterDay + (7 + _dst.stopdayOfWeek - _dow(ntpTime.year(), _dst.stopMon, _dst.stopAfterDay))%7;
-    _tsD1 = DateTime(ntpTime.year(), _dst.startMon, startDay, 1, 0, 0).unixtime();
-    _tsD2 = DateTime(ntpTime.year(), _dst.stopMon, stopDay, 1, 0, 0).unixtime();
-    // If we have an rtc connected update it
-    if (_rtc != NULL) {
-      DateTime dt = timeZoneDST(_currentTime.seconds);
-      if (_log) Serial.printf("Updating RTC with time: %u/%u/%u %u:%u:%u\n", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second());
-      _rtc->setTime(dt);
-      _rtc->update();
-    }
-    // Call synced callback if there is any
+  if (_syncedNow) {
+    _syncedNow = false;
     if (_ntpSyncCB != NULL) _ntpSyncCB();
   }
-  
-  return success;
 }
 
 // _________________________________________________________________________
 bool TimeHandler::_getTimeNTP() {
-
-    // Do not use log func while updating
-  if (_log) Serial.printf("Sending NTP packet...\n");
-  WiFi.hostByName(_ntpServerName, _timeServerIP);
-  // logger.log("To %s with IP: %s", _ntpServerName, _timeServerIP.toString().c_str());
-  // Reset all bytes in the buffer to 0
-  memset(_ntpBuffer, 0, PACKET_SIZE_NTP);
-  // Initialize values needed to form NTP requestjvbasd
-  _ntpBuffer[0] = 0b11100011; // LI, Version, Mode
-  _ntpBuffer[1] = 0; // Stratum, or type of clock
-  _ntpBuffer[2] = 6; // Polling Interval
-  _ntpBuffer[3] = 0xEC; // Peer Clock Precision
-  // 8 bytes of zero for Root Delay & Root Dispersion
-  _ntpBuffer[12]  = 49;
-  _ntpBuffer[13]  = 0x4E;
-  _ntpBuffer[14]  = 49;
-  _ntpBuffer[15]  = 52;
-  // all NTP fields have been given values, now
-  // you can send a packet requesting a timestamp:
-
-  long start = millis();
-  _udpNtp.beginPacket(_timeServerIP, 123); //NTP requests are to port 123
-  _udpNtp.write(_ntpBuffer, PACKET_SIZE_NTP);
-  _udpNtp.endPacket();// should flush
-  // Wait for packet to arrive with timeout of 2 seconds
-  int cb = _udpNtp.parsePacket();
-  while(!cb) {
-    if (start + 2000 < millis()) break;
-    cb = _udpNtp.parsePacket();
-    yield();
+  if (strlen(_ntpServerName) < 3) return false;
+  if (!_udpBegun) {
+    _udpBegun = _udpNtp.begin(2390);
+    if (!_udpBegun) return false;
   }
-  if (!cb) {
-    // Do not use log func while updating
-    if (_log) Serial.printf("No NTP response yet\n");
+
+  IPAddress serverIP;
+  if (!WiFi.hostByName(_ntpServerName, serverIP)) {
+    Serial.printf("Cannot resolve NTP server %s\n", _ntpServerName);
     return false;
   }
+  // Drop outdated answers
+  while (_udpNtp.parsePacket() > 0) _udpNtp.flush();
 
-  _ntpValidMillis = millis();
-  uint16_t tripDelayMs = (_ntpValidMillis-start)/2;
-  _ntpValidMillis -= tripDelayMs;
-  //Serial.print("Info:Received NTP packet, length=");
-  //Serial.println(cb);
-  // We've received a packet, read the data from it
-  _udpNtp.read(_ntpBuffer, PACKET_SIZE_NTP);
-  // read the packet into the buf
-  unsigned long highWord = word(_ntpBuffer[40], _ntpBuffer[41]);
-  unsigned long lowWord = word(_ntpBuffer[42], _ntpBuffer[43]);
-  // combine the four bytes (two words) into a long integer
-  // this is NTP time (seconds since Jan 1 1900):
-  unsigned long secsSince1900 = highWord << 16 | lowWord;
-  uint32_t frac  = (uint32_t) _ntpBuffer[44] << 24
-                 | (uint32_t) _ntpBuffer[45] << 16
-                 | (uint32_t) _ntpBuffer[46] <<  8
-                 | (uint32_t) _ntpBuffer[47] <<  0;
-  uint16_t mssec = ((uint64_t) frac *1000) >> 32;
-  // Unix time starts on Jan 1 1970. In seconds, that's 2208988800:
-  // subtract seventy years:
-  unsigned long epoch = secsSince1900 - 2208988800UL;
-  // Add the time we waited
-  // _ntpEpochSeconds = epoch;
-  // _ntpMilliseconds = mssec;
-  // logger.log("NTP Time: %s",  timeStr(_ntpEpochSeconds, _ntpMilliseconds));
-  _ntpTime.seconds = epoch;
-  _ntpTime.milliSeconds = mssec;
-  if (_log) {
-    DateTime dt = DateTime(_ntpTime.seconds + _locationOffset);
-    // Do not use log func while updating
-    Serial.printf("NTP Time: %u/%u/%u %u:%u:%u.%u\n", dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), _ntpTime.milliSeconds);
+  memset(_ntpBuffer, 0, PACKET_SIZE_NTP);
+  _ntpBuffer[0] = 0b11100011; // LI, Version, Mode
+  _ntpBuffer[1] = 0;          // Stratum, or type of clock
+  _ntpBuffer[2] = 6;          // Polling Interval
+  _ntpBuffer[3] = 0xEC;       // Peer Clock Precision
+  _ntpBuffer[12] = 49;
+  _ntpBuffer[13] = 0x4E;
+  _ntpBuffer[14] = 49;
+  _ntpBuffer[15] = 52;
+
+  unsigned long start = millis();
+  _udpNtp.beginPacket(serverIP, 123);
+  _udpNtp.write(_ntpBuffer, PACKET_SIZE_NTP);
+  _udpNtp.endPacket();
+
+  int cb = _udpNtp.parsePacket();
+  while (cb < PACKET_SIZE_NTP) {
+    if (millis() - start > NTP_TIMEOUT) {
+      Serial.printf("No NTP response\n");
+      return false;
+    }
+    yield();
+    cb = _udpNtp.parsePacket();
   }
+
+  unsigned long received = millis();
+  // Assume symmetric delay
+  unsigned long tripDelayMs = (received - start) / 2;
+  _udpNtp.read(_ntpBuffer, PACKET_SIZE_NTP);
+
+  // Transmit timestamp: seconds since 1900 and fraction
+  uint32_t secsSince1900 = (uint32_t)_ntpBuffer[40] << 24 | (uint32_t)_ntpBuffer[41] << 16 |
+                           (uint32_t)_ntpBuffer[42] << 8  | (uint32_t)_ntpBuffer[43];
+  uint32_t frac = (uint32_t)_ntpBuffer[44] << 24 | (uint32_t)_ntpBuffer[45] << 16 |
+                  (uint32_t)_ntpBuffer[46] << 8  | (uint32_t)_ntpBuffer[47];
+  uint32_t ms = ((uint64_t)frac * 1000) >> 32;
+  // Unix time starts on Jan 1 1970, that are 2208988800 seconds after 1900
+  uint32_t epoch = secsSince1900 - 2208988800UL;
+
+  if (!_plausible(epoch)) {
+    Serial.printf("Implausible NTP time %lu\n", (unsigned long)epoch);
+    return false;
+  }
+  _ntpTime.seconds = epoch;
+  _ntpTime.milliSeconds = ms;
+  _ntpValidMillis = received - tripDelayMs;
   return true;
 }
 
+// _________________________________________________________________________
+bool TimeHandler::_plausible(uint32_t utcSeconds) {
+  int year = DateTime(utcSeconds).year();
+  return year >= 2018 && year <= 2100;
+}
+
+// _________________________________________________________________________
 bool TimeHandler::valid() {
   if (_currentTime.seconds == 0) return false;
-  // if (_currentSeconds == 0) return false;
-
-  // DateTime ntpTime(_currentSeconds + _locationOffset);
-  DateTime ntpTime(_currentTime.seconds + _locationOffset);
-  // Make sanity check here.
-  if (ntpTime.year() < 2018 || ntpTime.year() > 2100 || ntpTime.month() > 12 || ntpTime.day() > 31) {
-    return false;
-  }
-
-  return true;
+  return _plausible(_currentTime.seconds);
 }
 
 // _________________________________________________________________________
 char * TimeHandler::timeStr(bool shortForm) {
   update();
-  // return timeStr(_currentSeconds, _currentMilliseconds, shortForm);
-  return timeStr(_currentTime.seconds, _currentTime.milliSeconds, shortForm);
-}
-
-// _________________________________________________________________________
-char * TimeHandler::timeStr(Timestamp ts, bool shortForm) {
-  return timeStr(ts.seconds, ts.milliSeconds, shortForm);
-}
-
-// _________________________________________________________________________
-char * TimeHandler::timeStr(DateTime dt, unsigned long ms, bool shortForm) {
+  DateTime dt = timeZoneDST(_currentTime.seconds);
   if (shortForm) {
     snprintf(_timeString, _MAX_TIME_STR_LENGTH, "%02u/%02u %02u:%02u:%02u", dt.month(), dt.day(),
-            dt.hour(), dt.minute(), dt.second());
+             dt.hour(), dt.minute(), dt.second());
   } else {
     snprintf(_timeString, _MAX_TIME_STR_LENGTH, "%02u/%02u/%04u %02u:%02u:%02u.%03u", dt.month(), dt.day(), dt.year(),
-            dt.hour(), dt.minute(), dt.second(), (unsigned int)ms);
+             dt.hour(), dt.minute(), dt.second(), (unsigned int)_currentTime.milliSeconds);
   }
   return _timeString;
 }
 
-
 // _________________________________________________________________________
-int TimeHandler::_dow(int y, int m, int d) { 
-  static int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+// Day of week, 0 = sunday ... 6 = saturday
+int TimeHandler::_dow(int y, int m, int d) {
+  static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
   y -= m < 3;
-  // Return day of week here with 0=Sun - 6=Sat
-  return (y + y/4 - y/100 + y/400 + t[m-1] + d) % 7; 
-}
-
-
-// _________________________________________________________________________
-DateTime TimeHandler::timeZoneDST(unsigned long s) {
-  // Add location offset to utc time
-  DateTime ttime(s + _locationOffset);
-  // If we want to be sensititve to DST (DST boarders recalculated on ntp request)
-  if (_dst.active) {
-    // int startDay = dst.startAfterDay + (7 + startdayOfWeek - _dow(ttime.year(), _dst.startMon, dst.startAfterDay))%7;
-    // int stopDay = dst.startAfterDay + (7 + stopdayOfWeek - _dow(ttime.year(), _dst.stopMon, dst.stopAfterDay))%7;
-    // // int startDay = 31 - _dow(ttime.year(), _dst.startMon, 31);
-    // // int stopDay = 31 - _dow(ttime.year(), _dst.stopMon, 31);
-    // DateTime d1(ttime.year(), _dst.startMon, startDay, 1, 0, 0);
-    // DateTime d2(ttime.year(), _dst.stopMon, stopDay, 1, 0, 0);
-    // uint32_t tsD1 = d1.unixtime();
-    // uint32_t tsD2 = d2.unixtime();
-    if (s >= _tsD1 && s <= _tsD2) {
-      return DateTime(s + _locationOffset + _dst.seconds);
-    }
-  }
-  return ttime;
-}
-
-
-
-// _________________________________________________________________________
-char * TimeHandler::timeStr(unsigned long s, unsigned long ms, bool shortForm) {
-  if (s == 0) {
-    return timeStr(DateTime(F(__DATE__), F(__TIME__)), 0, shortForm);
-  }
-  return timeStr(timeZoneDST(s), ms, shortForm);
-}
-
-
-// _________________________________________________________________________
-char * TimeHandler::timestampStr(Timestamp ts, bool shortForm) {
-  return timestampStr(ts.seconds, ts.milliSeconds, shortForm);
-}
-
-
-// _________________________________________________________________________
-char * TimeHandler::timestampStr(bool shortForm) {
-  update();
-  // return timestampStr(_currentSeconds, _currentMilliseconds, shortForm);
-  return timestampStr(_currentTime.seconds, _currentTime.milliSeconds, shortForm);
+  return (y + y/4 - y/100 + y/400 + t[m-1] + d) % 7;
 }
 
 // _________________________________________________________________________
-char * TimeHandler::timestampStr(unsigned long s, unsigned long ms, bool shortForm) {
-  if (shortForm) {
-    snprintf(&_timeStampStr[0], _MAX_TIME_STR_LENGTH, "%u", s);
-  } else {
-    snprintf(&_timeStampStr[0], _MAX_TIME_STR_LENGTH, "%u.%03u", s, ms);
-  }
-  return &_timeStampStr[0];
+// UTC timestamp 01:00 of the first dayOfWeek on or after afterDay
+uint32_t TimeHandler::_dstBoundary(int year, uint8_t month, uint8_t afterDay, uint8_t dayOfWeek) {
+  int day = afterDay + (7 + dayOfWeek - _dow(year, month, afterDay)) % 7;
+  return DateTime(year, month, day, 1, 0, 0).unixtime();
+}
+
+// _________________________________________________________________________
+void TimeHandler::_ensureDST(uint32_t utcSeconds) {
+  int year = DateTime(utcSeconds).year();
+  if (year == _dstYear) return;
+  _dstYear = year;
+  _tsD1 = _dstBoundary(year, _dst.startMon, _dst.startAfterDay, _dst.startdayOfWeek);
+  _tsD2 = _dstBoundary(year, _dst.stopMon, _dst.stopAfterDay, _dst.stopdayOfWeek);
+}
+
+// _________________________________________________________________________
+bool TimeHandler::_inDST(uint32_t utcSeconds) {
+  if (!_dst.active) return false;
+  _ensureDST(utcSeconds);
+  return utcSeconds >= _tsD1 && utcSeconds < _tsD2;
+}
+
+// _________________________________________________________________________
+uint32_t TimeHandler::_localToUtc(uint32_t localSeconds) {
+  uint32_t candidate = localSeconds - _locationOffset - _dst.seconds;
+  if (_inDST(candidate)) return candidate;
+  return localSeconds - _locationOffset;
+}
+
+// _________________________________________________________________________
+DateTime TimeHandler::timeZoneDST(uint32_t utcSeconds) {
+  uint32_t local = utcSeconds + _locationOffset;
+  if (_inDST(utcSeconds)) local += _dst.seconds;
+  return DateTime(local);
 }
