@@ -1,898 +1,645 @@
+#include <Arduino.h>
+
+// Must be set before FastLED is included: keep interrupts (WiFi) alive while writing LEDs
+#ifndef FASTLED_ALLOW_INTERRUPTS
 #define FASTLED_ALLOW_INTERRUPTS 0
+#endif
+
 #include <ESP8266WiFi.h>
 #include <ESP8266mDNS.h>
+#include <ESP8266WebServer.h>
+#include <DNSServer.h>
 #include <ArduinoOTA.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <EEPROM.h>
-#include <ESP8266WebServer.h>
-#define COLOR_ORDER GRB
+#include <LittleFS.h>
+#include <FastLED.h>
 
-#include "EspHtmlTemplateProcessor.h"
-
-#include "FastLED.h"
-// #include "website.h"
+#include "ESPTemplateProcessor.h"
 #include "config.h"
 #include "network.h"
 #include "DS3231_RTC.h"
-
 #include "timeHandling.h"
 #include "clocktwo_defines.h"
 
-void mylog(const char* _log, ...);
-void ntpUpdated();
-
-#define DEBUG 0
-// #define TIME_DEPENDENT_BRIGHTNESS
-
-#define BRIGHTNESS_ADJUST_RANGE 0.4
-#define MIN_START 6*60 +  0
-#define MAX_START 9*60 +  0
-#define MAX_STOP 18*60 +  0
-#define MIN_STOP 20*60 + 30
-
 #define DATA_PIN D3
+#define OTA_PASSWORD "clocktwo"
+
+void mylog(const char* _log, ...) __attribute__((format(printf, 1, 2)));
+void ntpUpdated();
+void onWifiConnect();
+void onWifiDisconnect();
+void handleSerial();
+void handleCaptivePortal();
+void mqttCallback(char* topic, byte* message, unsigned int length);
 
 bool updating = false;
-// DS3231_RTC rtc(-1, , int8_t scl) );
+// Time (millis) at which a pending restart happens, 0 if none
+unsigned long restartAt = 0;
 
-Rtc rtc(-1);
-
-
-bool wifiConnected = false;
-
+Rtc rtc;
 Configuration conf;
 
 #define TCP_UPDATE_INTV 200
-long tcpTimer = -TCP_UPDATE_INTV;
+unsigned long tcpTimer = 0;
 #define MAX_CLIENTS 3
 WiFiServer tcpServer(54321);
-// TCP clients and current connected state, each client is assigned a logger
+// TCP clients used as remote log, current connected state
 WiFiClient client[MAX_CLIENTS];
 bool clientConnected[MAX_CLIENTS] = {false};
 
-// Set web server for configuration on port 80
+// Web server for configuration on port 80
 ESP8266WebServer webServer(80);
-EspHtmlTemplateProcessor templateProcessor(&webServer);
-
-// Variable to store the HTTP request
-
+// Captive portal: while we run the access point every DNS name resolves to us
+DNSServer dnsServer;
+bool dnsRunning = false;
+ESPTemplateProcessor templateProcessor(webServer);
 
 #define MQTT_NEWTRY 30000
-long mqttTimer = -MQTT_NEWTRY;
-#define MQTT_TOPIC_SEPARATOR '/'
+unsigned long mqttTimer = 0;
+bool mqttTried = false;
 WiFiClient pubClient;
 PubSubClient mqttClient(pubClient);
 bool mqttConnected = false;
 
 #define COMMAND_MAX_SIZE 300
-// Command stuff send over what ever
 char command[COMMAND_MAX_SIZE] = {'\0'};
-char command2[COMMAND_MAX_SIZE] = {'\0'};
-StaticJsonDocument<2*COMMAND_MAX_SIZE> docRcv;
-StaticJsonDocument<2*COMMAND_MAX_SIZE> docSend;
+JsonDocument docRcv;
 
 #define MAX_TOPIC_LEN 50
 char pubSubTopic[MAX_TOPIC_LEN] = {'\0'};
 char pubOnTopic[MAX_TOPIC_LEN] = {'\0'};
 char pubColorTopic[MAX_TOPIC_LEN] = {'\0'};
 
-DateTime lastM;
-DateTime lastS;
-DateTime now;
-Timestamp lastTs;
-Timestamp nowTs;
-
-TimeHandler myTime(conf.myConf.timeServer, 1 * 3600, &rtc, &mylog, &ntpUpdated);
-
-int theHour = 0;
-int theMinute = 0;
-int theSecond = 0;
-uint8_t nightHourStart = NIGHT_HOUR_START;
-uint8_t nightHourStop = NIGHT_HOUR_STOP;
-uint8_t nightMinuteStart = NIGHT_MINUTE_START;
-uint8_t nightMinuteStop = NIGHT_MINUTE_STOP;
-uint8_t red = 0;
-uint8_t blue = 0;
-uint8_t green = 0;
-uint8_t backRed = 0;
-uint8_t backBlue = 0;
-uint8_t backGreen = 0;
-uint8_t dayRed = COLOR_RED;
-uint8_t dayBlue = COLOR_BLUE;
-uint8_t dayGreen = COLOR_GREEN;
-uint8_t nightRed = COLOR_RED;
-uint8_t nightBlue = COLOR_BLUE;
-uint8_t nightGreen = COLOR_GREEN;
-
-bool newTime = true;
+// Time zone offset to UTC without daylight saving (CET), see TimeHandler for DST rules
+TimeHandler myTime(conf.myConf.timeServer, 1 * 3600, &rtc, &ntpUpdated);
 
 CRGB leds[NUM_LEDS_ALL];
+// Word color currently used
+CRGB wordColor;
 
+uint8_t lastMinute = 255;
 
 void printConfig() {
   mylog("Name: %s", conf.myConf.name);
   mylog("mqttServer: %s", conf.myConf.mqttServer);
   mylog("mqttUser: %s", conf.myConf.mqttUser);
-  mylog("mqttPwd: %s", conf.myConf.mqttPwd);
   mylog("mqttPort: %u", conf.myConf.mqttPort);
   mylog("timeServer: %s", conf.myConf.timeServer);
-  
   mylog("Brightness: %u", conf.myConf.brightness);
-  mylog("Day: %u-%u",conf.myConf.secondsNightStart,conf.myConf.secondsNightStop);
-  mylog("DayColor: %u,%u,%u",conf.myConf.fgColor.red,conf.myConf.fgColor.green,conf.myConf.fgColor.blue);
-  mylog("BackColor: %u,%u,%u",conf.myConf.bgColor.red, conf.myConf.bgColor.green, conf.myConf.bgColor.blue);
-  mylog("NightColor: %u,%u,%u",conf.myConf.nightColor.red, conf.myConf.nightColor.green, conf.myConf.nightColor.blue);
+  mylog("Night: %lu-%lu", (unsigned long)conf.myConf.secondsNightStart, (unsigned long)conf.myConf.secondsNightStop);
+  mylog("DayColor: %u,%u,%u", conf.myConf.fgColor.red, conf.myConf.fgColor.green, conf.myConf.fgColor.blue);
+  mylog("BackColor: %u,%u,%u", conf.myConf.bgColor.red, conf.myConf.bgColor.green, conf.myConf.bgColor.blue);
+  mylog("NightColor: %u,%u,%u", conf.myConf.nightColor.red, conf.myConf.nightColor.green, conf.myConf.nightColor.blue);
+}
+
+void initLEDs() {
+  switch (conf.myConf.colorOrder) {
+    case ORDER_VALUE_GRB: FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, NUM_LEDS_ALL); break;
+    case ORDER_VALUE_BRG: FastLED.addLeds<WS2812B, DATA_PIN, BRG>(leds, NUM_LEDS_ALL); break;
+    default:  FastLED.addLeds<WS2812B, DATA_PIN, RGB>(leds, NUM_LEDS_ALL); break;
+  }
+}
+
+void testLEDs() {
+  const CRGB colors[] = {CRGB(50, 0, 0), CRGB(0, 50, 0), CRGB(0, 0, 50), CRGB(50, 50, 50)};
+  for (const CRGB& c : colors) {
+    fill_solid(leds, NUM_LEDS_ALL, c);
+    FastLED.show();
+    delay(150);
+  }
 }
 
 void setup() {
-  // Start the Serial Monitor
   Serial.begin(115200);
   delay(500);
-  SPIFFS.begin();
+  LittleFS.begin();
   conf.init();
-  //TODO: reset settings - wipe credentials for testing
-  // conf.makeDefault();
-  // conf.store();
-  
-  bool success = rtc.init();
-
-  mylog("\n\nRTC: %s", rtc.connected?"connected":"failed");
-  rtc.update();
-  mylog("RTC Time: %s", rtc.timeStr());
-
   conf.load();
-  printConfig();
-  
-  // Init network connection
-  Network::init(conf.myConf.name, conf.myConf.SSID, conf.myConf.PWD, onWifiConnect, onWifiDisconnect, false, &mylog);
 
-  if (conf.myConf.colorOrder != RGB && conf.myConf.colorOrder != GRB && conf.myConf.colorOrder != BRG) conf.myConf.colorOrder = RGB; 
+  rtc.init();
+  mylog("RTC: %s", rtc.connected ? "connected" : "not found");
+  if (rtc.connected) mylog("RTC Time: %s", rtc.timeStr());
+  printConfig();
+
+  if (conf.myConf.colorOrder != ORDER_VALUE_RGB && conf.myConf.colorOrder != ORDER_VALUE_GRB && conf.myConf.colorOrder != ORDER_VALUE_BRG) {
+    conf.myConf.colorOrder = ORDER_VALUE_RGB;
+  }
   initLEDs();
   FastLED.setBrightness(conf.myConf.brightness);
-  for (int i = 0; i < NUM_LEDS_ALL; i++) {
-    leds[i] = CRGB(0,0,0);
-  }
-  FastLED.show();
-  // Test all colors
-  for (int i = 0; i < NUM_LEDS_ALL; i++) {
-    leds[i] = CRGB(50,0,0);
-    delayMicroseconds(200);
-    FastLED.show();
-  }
-  delay(100);
-  for (int i = 0; i < NUM_LEDS_ALL; i++) {
-    leds[i] = CRGB(0,50,0);
-    delayMicroseconds(200);
-    FastLED.show();
-  }
-  delay(100);
-  for (int i = 0; i < NUM_LEDS_ALL; i++) {
-    leds[i] = CRGB(0,0,50);
-    delayMicroseconds(200);
-    FastLED.show();
-  }
-  delay(100);
-  for (int i = 0; i < NUM_LEDS_ALL; i++) {
-    leds[i] = CRGB(50,50,50);
-    delayMicroseconds(200);
-    FastLED.show();
-  }
-  delay(100);
-  
+  testLEDs();
 
-  webServer.on("/", handleRoot);      //Which routine to handle at root location
-  webServer.on("/wifi", handleWifi); //form action is handled here
-  webServer.on("/color", handleColor); //form action is handled here
-  webServer.on("/general", handleGeneral); //form action is handled here
+  Network::init(conf.myConf.name, conf.myConf.SSID, conf.myConf.PWD, onWifiConnect, onWifiDisconnect, &mylog);
+
+  webServer.on("/", handleRoot);
+  webServer.on("/wifi", handleWifi);
+  webServer.on("/color", handleColor);
+  webServer.on("/general", handleGeneral);
+  webServer.onNotFound([]() {
+    // Captive portal probes (generate_204, hotspot-detect.html, ...) end up here: send them to the page
+    if (Network::apMode) {
+      webServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+      webServer.send(302, "text/plain", "");
+    } else {
+      webServer.send(404, "text/plain", "Not found");
+    }
+  });
   webServer.begin();
 
   setupOTA();
+  pubClient.setTimeout(3000);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
-  setTheTime();
+  updateDisplay();
 
   mylog("Setup done");
 }
 
-int fakeSecond = 0;
-
 void loop() {
   Network::update();
-  // Arduino OTA
+  MDNS.update();
   ArduinoOTA.handle();
   // Do not do anything on ota update
   if (updating) return;
 
-  // Wifi mqtt and tcp are sadly all polling checks
-  // handleWifiConnect();
+  if (restartAt != 0 && (long)(millis() - restartAt) >= 0) ESP.restart();
+
   handleMQTTConnect();
   handleTCPClients();
-  webServer.handleClient();          //Handle client requests
+  webServer.handleClient();
+  handleSerial();
+  handleCaptivePortal();
 
-  // Get now
-  nowTs = myTime.timestamp();
-  // Second task
-  if (nowTs.seconds == lastTs.seconds) return;
-  mylog("");
-  lastTs = nowTs;
-  // Fake a day fast
-  // now = DateTime(myTime.utc_seconds()+fakeSecond);
-  // fakeSecond += 1;
-
-  if (nowTs.seconds%60 == 0) {
-    setTheTime();
-    mylog("Time set");
-    wifi_set_sleep_type(NONE_SLEEP_T);
-    // lastM = now;
-  }
+  // Redraw as soon as the minute changes
+  DateTime now = myTime.datetime();
+  if (now.minute() != lastMinute) updateDisplay();
 }
 
+void handleCaptivePortal() {
+  if (Network::apMode && !dnsRunning) {
+    dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+    dnsRunning = dnsServer.start(53, "*", WiFi.softAPIP());
+  } else if (!Network::apMode && dnsRunning) {
+    dnsServer.stop();
+    dnsRunning = false;
+  }
+  if (dnsRunning) dnsServer.processNextRequest();
+}
 
-String color2String(CRGB color) {
+// Restart shortly after the current web request has been answered
+void scheduleRestart() {
+  restartAt = millis() + 500;
+  if (restartAt == 0) restartAt = 1;
+}
+
+//===============================================================
+// Web server
+//===============================================================
+String color2String(const CRGB& color) {
   char str[7] = {'\0'};
-  snprintf(str, 7, "%.2X%.2X%.2X", color.red, color.green, color.blue);
+  snprintf(str, sizeof(str), "%02X%02X%02X", color.red, color.green, color.blue);
+  return String(str);
+}
+
+String secondsToTime(uint32_t seconds) {
+  char str[6] = {'\0'};
+  snprintf(str, sizeof(str), "%02u:%02u", (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60));
   return String(str);
 }
 
 String indexProcessor(const String& key) {
-  mylog("KEY IS %s", key.c_str());
   if (key == "NAME") return String(conf.myConf.name);
-  else if (key == "TIMES") return String(conf.myConf.timeServer);
-  else if (key == "MQTT") return String(conf.myConf.mqttServer);
-  else if (key == "SSID") return String(conf.myConf.SSID);
-  else if (key == "BRIGHTNESS") return String((uint8_t)((float)(conf.myConf.brightness)/255.0*100.0));
-  else if (key == "FGCOLOR") return color2String(conf.myConf.fgColor);
-  else if (key == "BGCOLOR") return color2String(conf.myConf.bgColor);
-  else if (key == "NIGHTCOLOR") return color2String(conf.myConf.nightColor);
-  else if (key == "NIGHTSTART") {
-    String str = "";
-    int h = conf.myConf.secondsNightStart/60/60;
-    int m = (conf.myConf.secondsNightStart/60%60);
-    if (h < 9) str += "0";
-    str += (uint8_t)(h);
-    str += ":";
-    if (m < 9) str += "0";
-    str += (uint8_t)(conf.myConf.secondsNightStart/60%60);
-    return String(str);
-  } else if (key == "NIGHTSTOP") {
-    String str = "";
-    int h = conf.myConf.secondsNightStop/60/60;
-    int m = (conf.myConf.secondsNightStop/60%60);
-    if (h < 9) str += "0";
-    str += (uint8_t)(h);
-    str += ":";
-    if (m < 9) str += "0";
-    str += (uint8_t)(conf.myConf.secondsNightStop/60%60);
-    return String(str);
-  }
-
-  return "oops";
+  if (key == "TIMES") return String(conf.myConf.timeServer);
+  if (key == "MQTT") return String(conf.myConf.mqttServer);
+  if (key == "SSID") return String(conf.myConf.SSID);
+  if (key == "BRIGHTNESS") return String((conf.myConf.brightness * 100 + 127) / 255);
+  if (key == "FGCOLOR") return color2String(conf.myConf.fgColor);
+  if (key == "BGCOLOR") return color2String(conf.myConf.bgColor);
+  if (key == "NIGHTCOLOR") return color2String(conf.myConf.nightColor);
+  if (key == "NIGHTSTART") return secondsToTime(conf.myConf.secondsNightStart);
+  if (key == "NIGHTSTOP") return secondsToTime(conf.myConf.secondsNightStop);
+  if (key == "ORDER_RGB") return conf.myConf.colorOrder == ORDER_VALUE_RGB ? "checked" : "";
+  if (key == "ORDER_GRB") return conf.myConf.colorOrder == ORDER_VALUE_GRB ? "checked" : "";
+  if (key == "ORDER_BRG") return conf.myConf.colorOrder == ORDER_VALUE_BRG ? "checked" : "";
+  return "";
 }
 
-
-
-//===============================================================
-// This routine is executed when you open its IP in browser
-//===============================================================
 void handleRoot() {
-  templateProcessor.processAndSend("/index.html", indexProcessor);
-}
-
-
-//===============================================================
-// This routine is executed when you press submit
-//===============================================================
-void handleGeneral() {
-  String MQTT = webServer.arg("MQTT"); 
-  String Name = webServer.arg("Name"); 
-  String Time = webServer.arg("Time"); 
-  String TimeS = webServer.arg("TimeS"); 
-  String NightStartS = webServer.arg("NightStart"); 
-  String NightStopS = webServer.arg("NightStop"); 
-
-  // Night start night stop
-  if (strlen(NightStartS.c_str()) > 4) {
-    mylog("NightStart: %s", NightStartS.c_str());
-    uint8_t hour = atoi(NightStartS.c_str());
-    uint8_t minute = atoi(&NightStartS.c_str()[3]);
-    if (hour < 24 && minute < 60) {
-      conf.myConf.secondsNightStart = hour*60*60 + minute*60;
-    }
-  }
-  if (strlen(NightStopS.c_str()) > 4) {
-    mylog("NightStop: %s", NightStopS.c_str());
-    uint8_t hour = atoi(NightStopS.c_str());
-    uint8_t minute = atoi(&NightStopS.c_str()[3]);
-    if (hour < 24 && minute < 60) {
-      conf.myConf.secondsNightStop = hour*60*60 + minute*60;
-    }
-  }
-  // Mqtt server
-  if (strlen(MQTT.c_str()) > 2) {
-    mylog("MQTT: %s", MQTT.c_str());
-    conf.setMQTTServer((char*)MQTT.c_str(), 1883, "", "");
-    // Need to reconnect mqtt
-    mqttConnected = false;
-    mqttClient.disconnect();
-  }
-  // Timeserver
-  if (strlen(TimeS.c_str()) > 2) {
-    mylog("TimeS: %s", TimeS.c_str());
-    conf.setTimeServerAddress((char*)TimeS.c_str());
-  }
-  // Name server
-  if (strlen(Name.c_str()) > 1) {
-    mylog("Name: %s", Name.c_str());
-    conf.setName((char*)Name.c_str());
-    // Need to reconnect mqtt
-    mqttConnected = false;
-    mqttClient.disconnect();
-  }
-  if (strlen(Time.c_str()) > 16) {
-    mylog("Time: %s", Time.c_str());
-    uint16_t year = atoi(&Time.c_str()[0]);
-    uint16_t month = atoi(&Time.c_str()[5]);
-    uint16_t day = atoi(&Time.c_str()[8]);
-    uint16_t hour = atoi(&Time.c_str()[11]);
-    uint16_t minute = atoi(&Time.c_str()[14]);
-    uint16_t second = atoi(&Time.c_str()[17]);
-    mylog("New Time: %u %u %u %u %u %u", year, month, day, hour, minute, second);
-    DateTime dt = DateTime(year, month, day, hour, minute, second);
-    myTime.setTime(dt);
-    mylog("New Time: %s", myTime.timeStr());
-  }
-  setTheTime();
-  conf.store();
-
-  String s = "<a href='/'> Back </a>";
-  webServer.send(200, "text/html", s); //Send web page
-}
-
-
-//===============================================================
-// This routine is executed when you press submit
-//===============================================================
-void handleWifi() {
-  String SSID = webServer.arg("SSID"); 
-  String PWD = webServer.arg("PWD"); 
-
-  mylog("SSID: %s, PWD: %s", SSID.c_str(), PWD.c_str());
-  
-  conf.setNetwork((char*)SSID.c_str(), (char*)PWD.c_str());
-  Network::checkNetwork();
-
-  String s = "<a href='/'> Back </a>";
-  webServer.send(200, "text/html", s); //Send web page
-}
-
-CRGB hexToCRGB(const char * hex) {
-  const char * pos = hex;
-  if (pos[0] == '#') pos++;
-  if (strlen(hex) < 3) return CRGB(0,0,0);
-  uint8_t rgb[3] = {0};
-  for (size_t count = 0; count < 3; count++) {
-    // Parse hex string of single byte
-    sscanf(pos, "%2hhx", &rgb[count]);
-    pos += 2;
-  }
-  return CRGB(rgb[0],rgb[1],rgb[2]);
-}
-
-void initLEDs() {
-  if (conf.myConf.colorOrder == GRB) {
-    FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, NUM_LEDS_ALL);
-  } else if (conf.myConf.colorOrder == BRG) {
-    FastLED.addLeds<WS2812B, DATA_PIN, BRG>(leds, NUM_LEDS_ALL);
-  } else {
-    FastLED.addLeds<WS2812B, DATA_PIN, RGB>(leds, NUM_LEDS_ALL);
-  }
-}
-//===============================================================
-// This routine is executed when you press submit
-//===============================================================
-void handleColor() {
-  String fgColor_S = webServer.arg("fgColor"); 
-  String bgColor_S = webServer.arg("bgColor"); 
-  String nightColor_S = webServer.arg("nightColor"); 
-  String brightness_S = webServer.arg("brightness"); 
-  String colorOrder_S = webServer.arg("order");
-   
- 
-  CRGB fgColor = hexToCRGB(fgColor_S.c_str());
-  CRGB bgColor = hexToCRGB(bgColor_S.c_str());
-  CRGB nightColor = hexToCRGB(nightColor_S.c_str());
-  uint8_t brightness = (uint8_t)((float)atoi(brightness_S.c_str()) / 100.0 * 255.0);
-
-  mylog("fgColor: %u %u %u", fgColor.red, fgColor.green, fgColor.blue);
-  mylog("bgColor: %u %u %u", bgColor.red, bgColor.green, bgColor.blue);
-  mylog("nightColor: %u %u %u", nightColor.red, nightColor.green, nightColor.blue);
-  mylog("brightness: %u", brightness);
-
-  conf.myConf.fgColor = CRGB(fgColor);
-  conf.myConf.bgColor = CRGB(bgColor);
-  conf.myConf.nightColor = CRGB(nightColor);
-  conf.myConf.brightness = brightness;
-  FastLED.setBrightness(conf.myConf.brightness);
-  
-  if (strlen(colorOrder_S.c_str()) > 2) {
-    if (strcmp(colorOrder_S.c_str(), "RGB") == 0) {
-      conf.myConf.colorOrder = RGB;
-      mylog("Color order: RGB");
-    } else if (strcmp(colorOrder_S.c_str(), "GRB") == 0) {
-      conf.myConf.colorOrder = GRB;
-      mylog("Color order: GRB");
-    } else if (strcmp(colorOrder_S.c_str(), "BRG") == 0) {
-      conf.myConf.colorOrder = BRG;
-      mylog("Color order: BRG");
-    }
-    conf.store();
-    // Sorry but this needs a restart
-    ESP.restart();
-    initLEDs();
-  }
-  
-  conf.store();
-  setTheTime();
-  
-  String s = "<a href='/'> Back </a>";
-  webServer.send(200, "text/html", s); //Send web page
-}
-
-
-
-
-
-
-float mapfloat(float x, float in_min, float in_max, float out_min, float out_max) {
- return (float)(x - in_min) * (out_max - out_min) / (float)(in_max - in_min) + out_min;
-}
-
-void setTheTime() {
-  now = myTime.datetime();
-  theHour = now.hour();
-  theMinute = now.minute();
-  theSecond = now.second();
-  backRed =  conf.myConf.bgColor.red;
-  backGreen =  conf.myConf.bgColor.green;
-  backBlue =  conf.myConf.bgColor.blue;
-
-  // Set Color according to day or night time
-  bool night = checkNightMode();
-  if (night) {
-    red = conf.myConf.nightColor.red;
-    green = conf.myConf.nightColor.green;
-    blue = conf.myConf.nightColor.blue;
-    for (int i = 0; i < NUM_LEDS_ALL ;i++) {
-      leds[i] = CRGB(0,0,0);
-    }
-  } else {
-    red = conf.myConf.fgColor.red;
-    green = conf.myConf.fgColor.green;
-    blue = conf.myConf.fgColor.blue;
-
-    for (int i = 0; i < NUM_LEDS_ALL ;i++) {
-      leds[i] = CRGB(conf.myConf.bgColor);
-    }
-  }
-
-  mylog("%u:%u Uhr, Night: %s", theHour, theMinute, night ? "yes":"no");
-     
-  boolean nextHour = false;
-  
-  // ES IST
-  int i = ES;
-  int j = -1;
-  int k = -1;
-  setLEDs(timeArray[i][ROW], timeArray[i][COL], timeArray[i][LENGTH]);
-  i = IST;
-  setLEDs(timeArray[i][ROW], timeArray[i][COL], timeArray[i][LENGTH]);
-  
-  // Get segment 
-  int interval = theMinute / 5;
-  int dot = theMinute % 5;
-  
-  setDot(dot);
-  
-  #ifdef DEBUG_TIME
-    mylog("%u:%u:%u Uhr", theHour, theMinute, theSecond);
-  #endif
-  
-  #ifdef DEBUG_INTERVAL
-    mylog("min: %u \tintv: %u \t dot: %u", theMinute, interval, dot);
-  #endif
-  
-  switch (interval) {
-    case 0:
-      i = -1;
-      j = UHR;
-      if (DEBUG) logappend("Voll");
-      break;
-    case 1:
-      i = FUENF_MINUTE;
-      j = NACH;
-      if (DEBUG) logappend("5 nach ");
-      break;
-    case 2:
-      i = ZEHN_MINUTE;
-      j = NACH;
-      if (DEBUG) logappend("10 nach ");
-      break;
-    case 3:
-      i = VIERTEL_MINUTE;
-      j = NACH;
-      if (DEBUG)logappend("15 nach ");
-      break;
-    case 4:
-      i = ZWANZIG_MINUTE;
-      j = NACH;
-      if (DEBUG) logappend("20 nach ");
-      break;
-    case 5:
-      i = FUENF_MINUTE;
-      j = VOR;
-      k = HALB;
-      nextHour = true;
-      if (DEBUG) logappend("5 vor halb ");
-      break;
-    case 6:
-      i = HALB;
-      nextHour = true;
-      if (DEBUG) logappend("halb ");
-      break;
-    case 7:
-      i = FUENF_MINUTE;
-      j = NACH;
-      k = HALB;
-      nextHour = true;
-      if (DEBUG) logappend("5 nach halb ");
-      break;
-    case 8:
-      i = ZWANZIG_MINUTE;
-      j = VOR;
-      nextHour = true;
-      if (DEBUG) logappend("20 vor ");
-      break;
-    case 9:
-      i = DREIVIER_MINUTE;
-      nextHour = true;
-      if (DEBUG) logappend("dreiviertel ");
-      break;
-    case 10:
-      i = ZEHN_MINUTE;
-      j = VOR;
-      nextHour = true;
-      if (DEBUG) logappend("10 vor ");
-      break;
-    case 11:
-      i = FUENF_MINUTE;
-      j = VOR;
-      nextHour = true;
-      if (DEBUG) logappend("5 vor ");
-      break;
-  }
-  if (DEBUG) logflush();
- 
-  if (i != -1) setLEDs(timeArray[i][ROW], timeArray[i][COL], timeArray[i][LENGTH]);
-  if (j != -1) setLEDs(timeArray[j][ROW], timeArray[j][COL], timeArray[j][LENGTH]);
-  if (k != -1) setLEDs(timeArray[k][ROW], timeArray[k][COL], timeArray[k][LENGTH]);
-  
-  int theHour2 = theHour % 12;
-  if (nextHour) {
-    theHour2++;
-    if (theHour2 > 11) {
-      theHour2 = 0;
-    }
-  }
-  // HOUR
-  if (theHour2 == 1 && interval == 0) i = EIN_HOUR;
-  else if (theHour2 == 1 && interval > 0) i = EINS_HOUR;
-  else if (theHour2 == 2) i = ZWEI_HOUR;
-  else if (theHour2 == 3) i = DREI_HOUR;
-  else if (theHour2 == 4) i = VIER_HOUR;
-  else if (theHour2 == 5) i = FUENF_HOUR;
-  else if (theHour2 == 6) i = SECHS_HOUR;
-  else if (theHour2 == 7) i = SIEBEN_HOUR;
-  else if (theHour2 == 8) i = ACHT_HOUR;
-  else if (theHour2 == 9) i = NEUN_HOUR;
-  else if (theHour2 == 10) i = ZEHN_HOUR;
-  else if (theHour2 == 11) i = ELF_HOUR;
-  else if (theHour2 == 0) i = ZWOELF_HOUR;
-  
-  setLEDs(timeArray[i][ROW], timeArray[i][COL], timeArray[i][LENGTH]);
-  FastLED.show();
-  delay(100);
-}
-
-void setDot(int dot) {
-  switch (dot) {
-    case 4:
-      leds[DOT_FOUR] = CRGB(red, green, blue);
-    case 3:
-      leds[DOT_THREE] = CRGB(red, green, blue);
-    case 2:
-      leds[DOT_TWO] = CRGB(red, green, blue);
-    case 1:
-      leds[DOT_ONE] = CRGB(red, green, blue);
-      break;
+  if (!templateProcessor.send("/index.html", indexProcessor)) {
+    webServer.send(500, "text/plain", "index.html missing, upload the filesystem image (pio run -t uploadfs)");
   }
 }
 
-void setLEDs(int row, int col, int length) {
-  int i = 0;
-  if (row %2 == 0) {
-    i = NUM_LEDS-1 - row*NUM_LEDS_ROW - col;
-    for (int j = length-1; j >= 0; j--) {
-      leds[i-j] = CRGB(red, green, blue);
-    }
-  }
-  else {
-    i = NUM_LEDS-1 - row*NUM_LEDS_ROW - (NUM_LEDS_COL - col); 
-    for (int j = length-1; j >= 0; j--) {
-      leds[i+j] = CRGB(red, green, blue);
-    }
-  }
+void redirectHome() {
+  webServer.sendHeader("Location", "/");
+  webServer.send(303);
 }
 
-void ntpUpdated() {
-  setTheTime();
+// Parse "HH:MM" into seconds of the day
+bool parseTimeOfDay(const String& str, uint32_t &seconds) {
+  unsigned hour, minute;
+  if (sscanf(str.c_str(), "%u:%u", &hour, &minute) != 2 || hour > 23 || minute > 59) return false;
+  seconds = hour * 3600 + minute * 60;
+  return true;
 }
 
-bool checkNightMode() {
-  uint32_t current = theHour*60*60+theMinute*60;
-  bool night = false;
-  if (conf.myConf.secondsNightStart < conf.myConf.secondsNightStop) {
-    if (conf.myConf.secondsNightStart <= current && current < conf.myConf.secondsNightStop) night = true;
-  } else {
-    if (current >= conf.myConf.secondsNightStart || current < conf.myConf.secondsNightStop) night = true;
-  }
-  return night;
-}
-
-
-/****************************************************
- * Decode JSON command from string to json dictionary
- ****************************************************/
-bool parseCommand(char * cmd) {
-  // Deserialize the JSON document
-  DeserializationError error = deserializeJson(docRcv, cmd);
-  
-  // Test if parsing succeeds.
-  if (error) {
-    // Remove all unallowed json characters to prevent error 
-    uint32_t len = strlen(cmd);
-    if (len > 30) len = 30;
-    for (size_t i = 0; i < len; i++) {
-      if (cmd[i] == '\r' || cmd[i] == '\n' || cmd[i] == '"' || cmd[i] == '}' || cmd[i] == '{') cmd[i] = '_';
-    }
-    mylog("deserializeJson() failed: %.30s", &cmd[0]);
-    return false;
+// Only letters, digits and '-' are allowed in host names
+bool validName(const String& name) {
+  if (name.length() < 1 || name.length() >= MAX_NAME_LEN) return false;
+  for (size_t i = 0; i < name.length(); i++) {
+    if (!isAlphaNumeric(name[i]) && name[i] != '-') return false;
   }
   return true;
 }
 
-/****************************************************
- * Indicate that someone else is currently sampling 
- * and we cannot perform the requested action
- * This function just build the string msg for it
- ****************************************************/
+// Parse "RRGGBB" with optional leading '#'
+bool hexToCRGB(const String& hex, CRGB &color) {
+  const char * pos = hex.c_str();
+  if (pos[0] == '#') pos++;
+  if (strlen(pos) != 6) return false;
+  char * end = NULL;
+  uint32_t value = strtoul(pos, &end, 16);
+  if (*end != '\0') return false;
+  color = CRGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+  return true;
+}
+
+void handleGeneral() {
+  String mqtt = webServer.arg("MQTT");
+  String name = webServer.arg("Name");
+  String time = webServer.arg("Time");
+  String timeServer = webServer.arg("TimeS");
+  mqtt.trim();
+  name.trim();
+  timeServer.trim();
+
+  uint32_t seconds;
+  if (parseTimeOfDay(webServer.arg("NightStart"), seconds)) conf.myConf.secondsNightStart = seconds;
+  if (parseTimeOfDay(webServer.arg("NightStop"), seconds)) conf.myConf.secondsNightStop = seconds;
+
+  if (mqtt.length() > 2 && mqtt.length() < MAX_DNS_LEN) {
+    mylog("MQTT: %s", mqtt.c_str());
+    conf.setMQTTServer(mqtt.c_str(), 1883, "", "");
+    // Need to reconnect mqtt
+    mqttClient.disconnect();
+    mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
+  }
+  if (timeServer.length() > 2 && timeServer.length() < MAX_DNS_LEN) {
+    mylog("TimeS: %s", timeServer.c_str());
+    conf.setTimeServerAddress(timeServer.c_str());
+  }
+  bool nameChanged = false;
+  if (validName(name) && name != conf.myConf.name) {
+    mylog("Name: %s", name.c_str());
+    conf.setName(name.c_str());
+    nameChanged = true;
+  }
+  // "YYYY-MM-DDTHH:MM[:SS]"
+  unsigned year, month, day, hour, minute, second = 0;
+  if (sscanf(time.c_str(), "%u-%u-%uT%u:%u:%u", &year, &month, &day, &hour, &minute, &second) >= 5 &&
+      year >= 2018 && year <= 2099 && month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
+      hour < 24 && minute < 60 && second < 60) {
+    myTime.setTime(DateTime(year, month, day, hour, minute, second));
+    mylog("New Time: %s", myTime.timeStr());
+  }
+  conf.store();
+  updateDisplay();
+  redirectHome();
+  // The name is used for host name, mDNS, access point and mqtt topics
+  if (nameChanged) scheduleRestart();
+}
+
+void handleWifi() {
+  String ssid = webServer.arg("SSID");
+  String pwd = webServer.arg("PWD");
+  if (ssid.length() < 1 || ssid.length() >= MAX_NETWORK_LEN || pwd.length() >= MAX_PWD_LEN) {
+    webServer.send(400, "text/plain", "Invalid SSID or password");
+    return;
+  }
+  mylog("WiFi submit: SSID \"%s\" (%u), pwd length %u", ssid.c_str(), (unsigned)ssid.length(), (unsigned)pwd.length());
+  conf.setNetwork(ssid.c_str(), pwd.c_str());
+  // Answer first, the connect attempt might drop the access point
+  redirectHome();
+  Network::checkNetwork();
+}
+
+void handleColor() {
+  CRGB color;
+  if (webServer.hasArg("fgColor") && hexToCRGB(webServer.arg("fgColor"), color)) conf.myConf.fgColor = color;
+  if (webServer.hasArg("bgColor") && hexToCRGB(webServer.arg("bgColor"), color)) conf.myConf.bgColor = color;
+  if (webServer.hasArg("nightColor") && hexToCRGB(webServer.arg("nightColor"), color)) conf.myConf.nightColor = color;
+  if (webServer.hasArg("brightness")) {
+    int percent = constrain(webServer.arg("brightness").toInt(), 0, 100);
+    conf.myConf.brightness = (uint8_t)((percent * 255 + 50) / 100);
+    FastLED.setBrightness(conf.myConf.brightness);
+  }
+
+  bool restart = false;
+  String order = webServer.arg("order");
+  uint8_t newOrder = conf.myConf.colorOrder;
+  if (order == "RGB") newOrder = ORDER_VALUE_RGB;
+  else if (order == "GRB") newOrder = ORDER_VALUE_GRB;
+  else if (order == "BRG") newOrder = ORDER_VALUE_BRG;
+  if (newOrder != conf.myConf.colorOrder) {
+    conf.myConf.colorOrder = newOrder;
+    mylog("Color order: %s", order.c_str());
+    // The LED driver is set up at compile time, this needs a restart
+    restart = true;
+  }
+
+  conf.store();
+  updateDisplay();
+  redirectHome();
+  if (restart) scheduleRestart();
+}
+
+//===============================================================
+// Clock face
+//===============================================================
+// Per five minute interval: {minute word, preposition, extra word}, -1 if unused
+static const int8_t intervalWords[12][3] = {
+  {-1,              UHR,  -1},
+  {FUENF_MINUTE,    NACH, -1},
+  {ZEHN_MINUTE,     NACH, -1},
+  {VIERTEL_MINUTE,  NACH, -1},
+  {ZWANZIG_MINUTE,  NACH, -1},
+  {FUENF_MINUTE,    VOR,  HALB},
+  {HALB,            -1,   -1},
+  {FUENF_MINUTE,    NACH, HALB},
+  {ZWANZIG_MINUTE,  VOR,  -1},
+  {DREIVIER_MINUTE, -1,   -1},
+  {ZEHN_MINUTE,     VOR,  -1},
+  {FUENF_MINUTE,    VOR,  -1},
+};
+
+// Hour words, index is hour % 12
+static const int8_t hourWords[12] = {
+  ZWOELF_HOUR, EINS_HOUR, ZWEI_HOUR, DREI_HOUR, VIER_HOUR, FUENF_HOUR,
+  SECHS_HOUR, SIEBEN_HOUR, ACHT_HOUR, NEUN_HOUR, ZEHN_HOUR, ELF_HOUR
+};
+
+// LED index of a column in a row. The LEDs are wired as snake starting at the last LED
+int ledIndex(int row, int col) {
+  if (row % 2 == 0) return NUM_LEDS - 1 - row * NUM_LEDS_ROW - col;
+  return NUM_LEDS - 1 - row * NUM_LEDS_ROW - (NUM_LEDS_COL - col);
+}
+
+void setWord(int word) {
+  if (word < 0) return;
+  for (int j = 0; j < timeArray[word][LENGTH]; j++) {
+    leds[ledIndex(timeArray[word][ROW], timeArray[word][COL] + j)] = wordColor;
+  }
+}
+
+void setDot(int dot) {
+  if (dot >= 1) leds[DOT_ONE] = wordColor;
+  if (dot >= 2) leds[DOT_TWO] = wordColor;
+  if (dot >= 3) leds[DOT_THREE] = wordColor;
+  if (dot >= 4) leds[DOT_FOUR] = wordColor;
+}
+
+bool isNight(uint32_t secondsOfDay) {
+  uint32_t start = conf.myConf.secondsNightStart;
+  uint32_t stop = conf.myConf.secondsNightStop;
+  if (start == stop) return false;
+  if (start < stop) return start <= secondsOfDay && secondsOfDay < stop;
+  // Night spans midnight
+  return secondsOfDay >= start || secondsOfDay < stop;
+}
+
+void updateDisplay() {
+  DateTime now = myTime.datetime();
+  int hour = now.hour();
+  int minute = now.minute();
+  lastMinute = minute;
+
+  bool night = isNight(hour * 3600UL + minute * 60UL);
+  if (night) {
+    wordColor = conf.myConf.nightColor;
+    fill_solid(leds, NUM_LEDS_ALL, CRGB::Black);
+  } else {
+    wordColor = conf.myConf.fgColor;
+    fill_solid(leds, NUM_LEDS_ALL, conf.myConf.bgColor);
+  }
+  mylog("%02d:%02d Uhr, Night: %s", hour, minute, night ? "yes" : "no");
+
+  setWord(ES);
+  setWord(IST);
+  setDot(minute % 5);
+
+  int interval = minute / 5;
+  for (int i = 0; i < 3; i++) setWord(intervalWords[interval][i]);
+
+  // From "fünf vor halb" on the next hour is named
+  int hourIndex = (hour + (interval >= 5 ? 1 : 0)) % 12;
+  int hourWord = hourWords[hourIndex];
+  if (hourIndex == 1 && interval == 0) hourWord = EIN_HOUR;
+  setWord(hourWord);
+
+  FastLED.show();
+}
+
+void ntpUpdated() {
+  updateDisplay();
+}
+
+//===============================================================
+// MQTT and JSON commands
+//===============================================================
+// Read [r,g,b]
+bool readColor(JsonVariantConst variant, CRGB &color) {
+  JsonArrayConst array = variant.as<JsonArrayConst>();
+  if (array.size() < 3) return false;
+  color = CRGB((uint8_t)array[0].as<int>(), (uint8_t)array[1].as<int>(), (uint8_t)array[2].as<int>());
+  return true;
+}
+
+// Read [hour, minute]
+bool readTimeOfDay(JsonVariantConst variant, uint32_t &seconds) {
+  JsonArrayConst array = variant.as<JsonArrayConst>();
+  if (array.size() < 2) return false;
+  int hour = array[0].as<int>();
+  int minute = array[1].as<int>();
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return false;
+  seconds = hour * 3600UL + minute * 60UL;
+  return true;
+}
+
+void publishColor() {
+  if (!mqttClient.connected()) return;
+  char colors[12] = {'\0'};
+  snprintf(colors, sizeof(colors), "%u,%u,%u", conf.myConf.fgColor.red, conf.myConf.fgColor.green, conf.myConf.fgColor.blue);
+  mqttClient.publish(pubColorTopic, colors);
+}
+
+// All commands look like: {"color":[r,g,b], "bgColor":[r,g,b], "nightColor":[r,g,b],
+//                          "nightStart":[h,m], "nightStop":[h,m]}
 void handleJSON() {
-  // All commands look like the following:
-  // {"cmd":"commandName", "payload":{<possible data>}}
-  // e.g. mdns
-
-  JsonObject root = docRcv.as<JsonObject>();
-
   bool validCmd = false;
-  JsonVariant colorVariant = root["color"];
-  if (!colorVariant.isNull()) {
-    JsonArray color = root["color"].as<JsonArray>();
-    dayRed = (uint8_t)color[0].as<int>();
-    dayGreen = (uint8_t)color[1].as<int>();
-    dayBlue = (uint8_t)color[2].as<int>();
-    conf.myConf.fgColor = CRGB(dayRed, dayGreen, dayBlue);
-    mylog("Set color to: %u,%u,%u", dayRed, dayGreen, dayBlue);
+  CRGB color;
+  uint32_t seconds;
+  if (readColor(docRcv["color"], color)) {
+    conf.myConf.fgColor = color;
     validCmd = true;
   }
-  JsonVariant bgColorVariant = root["bgColor"];
-  if (!bgColorVariant.isNull()) {
-    JsonArray mycolor = root["bgColor"].as<JsonArray>();
-    backRed = (uint8_t)mycolor[0].as<int>();
-    backGreen = (uint8_t)mycolor[1].as<int>();
-    backBlue = (uint8_t)mycolor[2].as<int>();
-    conf.myConf.bgColor = CRGB(backRed, backGreen, backBlue);
-    mylog("Set bg color to: %u,%u,%u", backRed, backGreen, backBlue);
+  if (readColor(docRcv["bgColor"], color)) {
+    conf.myConf.bgColor = color;
     validCmd = true;
   }
-  JsonVariant nightColorVariant = root["nightColor"];
-  if (!nightColorVariant.isNull()) {
-    JsonArray color = root["nightColor"].as<JsonArray>();
-    nightRed = (uint8_t)color[0].as<int>();
-    nightGreen = (uint8_t)color[1].as<int>();
-    nightBlue = (uint8_t)color[2].as<int>();
-    conf.myConf.nightColor = CRGB(nightRed, nightGreen, nightBlue);
-    mylog("Set night color to: %u,%u,%u", nightRed, nightGreen, nightBlue);
+  if (readColor(docRcv["nightColor"], color)) {
+    conf.myConf.nightColor = color;
     validCmd = true;
   }
-  JsonVariant nightStartVariant = root["nightStart"];
-  if (!nightStartVariant.isNull()) {
-    JsonArray time = root["nightStart"].as<JsonArray>();
-    nightHourStart = (uint8_t)time[0].as<int>();
-    nightMinuteStart = (uint8_t)time[1].as<int>();
-    conf.myConf.secondsNightStart = nightHourStart*60*60+nightMinuteStart*60;
-    mylog("Set Night start: %u:%u", nightHourStart, nightMinuteStart);
+  if (readTimeOfDay(docRcv["nightStart"], seconds)) {
+    conf.myConf.secondsNightStart = seconds;
     validCmd = true;
   }
-  JsonVariant nightStopVariant = root["nightStop"];
-  if (!nightStopVariant.isNull()) {
-    JsonArray time = root["nightStop"].as<JsonArray>();
-    nightHourStop = (uint8_t)time[0].as<int>();
-    nightMinuteStop = (uint8_t)time[1].as<int>();
-    conf.myConf.secondsNightStop = nightHourStop*60*60+nightMinuteStop*60;
-    mylog("Set Night stop: %u:%u", nightHourStop, nightMinuteStop);
+  if (readTimeOfDay(docRcv["nightStop"], seconds)) {
+    conf.myConf.secondsNightStop = seconds;
     validCmd = true;
   }
 
   if (validCmd) {
     conf.store();
-    // storeEEPROM();
     printConfig();
-    setTheTime();
+    updateDisplay();
   } else {
     mylog("unknown cmd");
   }
-  char colors[12] = {'\0'};
-  snprintf(colors, 12, "%u,%u,%u", dayRed, dayGreen, dayBlue);
-  if (mqttClient.connected()) {
-    mqttClient.publish(pubColorTopic, colors);
-  }
+  publishColor();
 }
 
 void mqttCallback(char* topic, byte* message, unsigned int length) {
-  memcpy(&command[0], message, length);
+  if (length >= COMMAND_MAX_SIZE) {
+    mylog("MQTT msg too long: %u", length);
+    return;
+  }
+  memcpy(command, message, length);
   command[length] = '\0';
   mylog("MQTT msg on topic: %s: %s", topic, command);
 
-  // Search for last topic separator
-  size_t topicLen = strlen(topic);
-  // On not found, this will start from the beginning of the topic string
-  int lastSep = -1;
-  for (size_t i = 0; i < topicLen; i++) {
-    if (topic[i] == '\0') break;
-    if (topic[i] == MQTT_TOPIC_SEPARATOR) lastSep = i;
-  }
-  char * topicEnd = &topic[lastSep+1];
-
-  mylog("Last Seperator: %s",topicEnd);
-
-  char *p = topic;
-  char *start;
-  while ((start = strtok_r(p, "/", &p)) != NULL) {
-    sprintf(&command2[0], "%s", start);
-    mylog(command2);
-  }
+  // The last topic level is the command
+  const char * topicEnd = strrchr(topic, '/');
+  topicEnd = topicEnd == NULL ? topic : topicEnd + 1;
 
   if (strcmp(topicEnd, "cmd") == 0) {
-    JsonObject obj = docSend.to<JsonObject>();
-    obj.clear();
-
-    bool success = parseCommand(&command[0]);
-    if (not success) {
-      mylog("Error Parsing command");
+    DeserializationError error = deserializeJson(docRcv, command);
+    if (error) {
+      mylog("deserializeJson() failed: %s", error.c_str());
     } else {
       handleJSON();
     }
   } else if (strcmp(topicEnd, "on") == 0) {
-    if (mqttClient.connected()) {
-      mqttClient.publish(pubOnTopic, "1");
-    }
+    if (mqttClient.connected()) mqttClient.publish(pubOnTopic, "1");
   } else if (strcmp(topicEnd, "color") == 0) {
-    char colors[12] = {'\0'};
-    snprintf(colors, 12, "%u,%u,%u", dayRed, dayGreen, dayBlue);
-    if (mqttClient.connected()) {
-      mqttClient.publish(pubColorTopic, colors);
-    }
+    publishColor();
   }
-}
-
-void subscribeMQTT() {
-  sprintf(pubSubTopic, "%s/set/+", conf.myConf.name);
-  sprintf(pubOnTopic, "%s/get/on", conf.myConf.name);
-  sprintf(pubColorTopic, "%s/get/color", conf.myConf.name);
-  mqttClient.subscribe(pubSubTopic);
-  mqttClient.loop();
-  mylog("MQTT subscribed to: %s", pubSubTopic);
-}
-
-void onMqttDisconnect() {
-  mylog("MQTT Disconnected");
 }
 
 void onMqttConnect() {
   mylog("MQTT server %s connected", conf.myConf.mqttServer);
-  subscribeMQTT();
+  snprintf(pubSubTopic, MAX_TOPIC_LEN, "%s/set/+", conf.myConf.name);
+  snprintf(pubOnTopic, MAX_TOPIC_LEN, "%s/get/on", conf.myConf.name);
+  snprintf(pubColorTopic, MAX_TOPIC_LEN, "%s/get/color", conf.myConf.name);
+  mqttClient.subscribe(pubSubTopic);
+  mylog("MQTT subscribed to: %s", pubSubTopic);
+}
+
+void handleMQTTConnect() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+    return;
+  }
+  if (mqttConnected) {
+    mqttConnected = false;
+    mylog("MQTT Disconnected");
+  }
+  // No MQTT setting
+  if (strlen(conf.myConf.mqttServer) < 3) return;
+  if (mqttTried && (millis() - mqttTimer) < MQTT_NEWTRY) return;
+  mqttTried = true;
+  mqttTimer = millis();
+
+  mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
+  bool conn;
+  if (strlen(conf.myConf.mqttUser) > 1 && strlen(conf.myConf.mqttPwd) > 1) {
+    conn = mqttClient.connect(conf.myConf.name, conf.myConf.mqttUser, conf.myConf.mqttPwd);
+  } else {
+    conn = mqttClient.connect(conf.myConf.name);
+  }
+  if (conn) {
+    mqttConnected = true;
+    onMqttConnect();
+  } else {
+    mylog("cannot connect to mqtt server %s", conf.myConf.mqttServer);
+  }
+}
+
+//===============================================================
+// Network
+//===============================================================
+void initMDNS() {
+  if (!MDNS.begin(conf.myConf.name)) {
+    mylog("Error Setting up MDNS responder!");
+    return;
+  }
+  MDNS.addService("http", "tcp", 80);
+  MDNS.addService("_clocktwo", "_tcp", 54321);
 }
 
 void onWifiDisconnect() {
   mylog("Wifi Disconnected");
   myTime.networkConnected = false;
-  wifiConnected = false;
 }
 
 void onWifiConnect() {
   if (!Network::apMode) {
-    mylog("Connection to Wifi successfull");
+    mylog("Connection to Wifi successful");
     mylog("IP: %s", WiFi.localIP().toString().c_str());
-    wifiConnected = true;
     myTime.networkConnected = true;
     myTime.updateNTPTime();
-
-    initMDNS();
   } else {
-    mylog("Soft AP opened");
-    wifiConnected = true;
-    initMDNS();
+    mylog("Soft AP opened, IP: %s", WiFi.softAPIP().toString().c_str());
+    myTime.networkConnected = false;
   }
+  initMDNS();
   tcpServer.stop();
   tcpServer.begin();
 }
 
-/****************************************************
- * Init the MDNs name from eeprom, only the number ist
- * stored in the eeprom, construct using prefix.
- ****************************************************/
-void initMDNS() {
-  if (!MDNS.begin(conf.myConf.name)) { 
-    mylog("Error Setting up MDNS responder!");
-  }
-  MDNS.addService("_clocktwo", "_tcp", 54321);
-}
-
-void onClientConnect(WiFiClient &newClient) {
-  mylog("Client with IP %s connected on port %u", newClient.remoteIP().toString().c_str(), newClient.remotePort());
-}
-
-void onClientDisconnect(WiFiClient &oldClient) {
-  mylog("Client discconnected %s port %u", oldClient.remoteIP().toString().c_str(), oldClient.remotePort());
-}
-
-
-/****************************************************
- * Setup the OTA updates progress
- ****************************************************/
-// To display only full percent updates
-unsigned int oldPercent = 0;
 void setupOTA() {
   // Same name as mdns
   ArduinoOTA.setHostname(conf.myConf.name);
-  ArduinoOTA.setPassword("clocktwo"); 
+  ArduinoOTA.setPassword(OTA_PASSWORD);
 
   ArduinoOTA.onStart([]() {
     mylog("Start updating");
     updating = true;
-    // Disconnecting all connected clients
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
       if (clientConnected[i]) {
-        onClientDisconnect(client[i]);
+        client[i].stop();
         clientConnected[i] = false;
       }
     }
-    tcpServer.stop(); 
-    tcpServer.close(); 
+    tcpServer.stop();
   });
 
   ArduinoOTA.onEnd([]() {
     Serial.println("End");
   });
 
+  // To display only full percent updates
+  static unsigned int oldPercent = 0;
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    unsigned int percent = (progress / (total / 100));
+    unsigned int percent = progress / (total / 100);
     if (percent != oldPercent) {
-      Serial.printf("Progress: %u%%\r\n", (progress / (total / 100)));
+      Serial.printf("Progress: %u%%\r\n", percent);
       oldPercent = percent;
     }
   });
-  
+
   ArduinoOTA.onError([](ota_error_t error) {
     Serial.printf("Error[%u]: ", error);
     if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
@@ -900,136 +647,210 @@ void setupOTA() {
     else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
     else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
     else if (error == OTA_END_ERROR) Serial.println("End Failed");
-    // No matter what happended, simply restart
+    // No matter what happened, simply restart
     ESP.restart();
   });
-  // Enable OTA
-  ArduinoOTA.begin();
+  // mDNS is handled by initMDNS
+  ArduinoOTA.begin(false);
 }
 
+//===============================================================
+// Remote logging over TCP
+//===============================================================
 void handleTCPClients() {
-  if ((long)(millis() - tcpTimer) < 0) return;
-  tcpTimer += TCP_UPDATE_INTV;
-  if ((long)(millis() - tcpTimer) < 0) tcpTimer = millis() + TCP_UPDATE_INTV; 
-    
-  // Handle client connect
-  WiFiClient newClient = tcpServer.available();
+  if (millis() - tcpTimer < TCP_UPDATE_INTV) return;
+  tcpTimer = millis();
+
+  WiFiClient newClient = tcpServer.accept();
   if (newClient) {
     bool added = false;
-    // Loop over all clients and look where we can store the pointer... 
     for (size_t i = 0; i < MAX_CLIENTS; i++) {
       if (!clientConnected[i]) {
         client[i] = newClient;
-        // Set connected flag
         clientConnected[i] = true;
         added = true;
-        onClientConnect(client[i]);
+        mylog("Client with IP %s connected on port %u", newClient.remoteIP().toString().c_str(), newClient.remotePort());
         break;
       }
     }
     if (!added) {
-      mylog("Too much clients, could not add %s", newClient.remoteIP().toString().c_str());
+      mylog("Too many clients, could not add %s", newClient.remoteIP().toString().c_str());
       newClient.stop();
-    } 
+    }
   }
 
-  // Handle disconnect
   for (size_t i = 0; i < MAX_CLIENTS; i++) {
-    if (clientConnected[i] and !client[i].connected()) {
-      onClientDisconnect(client[i]);
+    if (clientConnected[i] && !client[i].connected()) {
+      mylog("Client disconnected");
+      client[i].stop();
       clientConnected[i] = false;
     }
   }
 }
 
-void handleMQTTConnect() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (mqttClient.connected()) {
-    mqttClient.loop();
-  } else {
-    // No MQTT setting
-    if (strlen(conf.myConf.mqttServer) < 3) return;
-    if (mqttConnected) {
-      mqttConnected = false;
-      onMqttDisconnect();
-      mqttTimer = millis() - MQTT_NEWTRY;
-    }
-    if ((long)(millis() - mqttTimer) < 0) return;
-    mqttTimer += MQTT_NEWTRY;
-    if ((long)(millis() - mqttTimer) < 0) mqttTimer = millis() + MQTT_NEWTRY; 
-    bool conn = false;
-    mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
-    if (strlen(conf.myConf.mqttUser) > 1 && strlen(conf.myConf.mqttPwd) > 1) {
-      conn = mqttClient.connect(conf.myConf.name, conf.myConf.mqttUser, conf.myConf.mqttPwd);
-    } else {
-      conn = mqttClient.connect(conf.myConf.name);
-    }
-    // MQTT Connection
-    if (conn) {
-      mqttConnected = true;
-      onMqttConnect();
-    } else {
-      mylog("cannot connect to mqtt server %s", conf.myConf.mqttServer);
-    }
-  }
-}
-
-
-
-
-
-#define MAX_LOG_TEXT_LENGTH 500
-
-char _logText[MAX_LOG_TEXT_LENGTH];
-
-bool newLine = true;
-
-char * timeStr() {
-  return myTime.timeStr(true);
-}
-
-int _idx = 0;
-void logflush() {
-  _mylog(&_logText[0]);
-  _idx = 0;
-}
-
-void logappend(char* _log, ...) {
-  logappend((const char*)_log);
-}
-
-void logappend(const char* _log, ...) {
-  if (_idx == 0) {
-    _idx += snprintf(&_logText[_idx], MAX_LOG_TEXT_LENGTH, "%s: ", timeStr());
-  }
-  va_list args;
-  va_start(args, _log);
-  _idx += vsnprintf(&_logText[_idx], MAX_LOG_TEXT_LENGTH,  _log, args);
-  va_end(args);
-}
-
-void mylog(char* _log, ...) {
-  mylog((const char*)_log);
-}
+//===============================================================
+// Logging
+//===============================================================
+#define MAX_LOG_TEXT_LENGTH 256
 
 void mylog(const char* _log, ...) {
-  if (_idx == 0) {
-    _idx = snprintf(&_logText[0], MAX_LOG_TEXT_LENGTH, "%s: ", timeStr());
-  }
+  char text[MAX_LOG_TEXT_LENGTH];
+  int len = snprintf(text, sizeof(text), "%s: ", myTime.timeStr(true));
   va_list args;
   va_start(args, _log);
-  _idx += vsnprintf(&_logText[_idx], MAX_LOG_TEXT_LENGTH,  _log, args);
+  vsnprintf(text + len, sizeof(text) - len, _log, args);
   va_end(args);
-  _mylog(&_logText[0]);
-  _idx = 0;
+
+  Serial.println(text);
+  for (size_t i = 0; i < MAX_CLIENTS; i++) {
+    if (clientConnected[i] && client[i].connected()) client[i].println(text);
+  }
 }
 
-void _mylog(const char* _log) {
-    // Has to be a one liner since data might be written from somewhere else
-  Serial.println(_log);
+//===============================================================
+// Serial commands: type "help" in the serial monitor (115200, newline)
+//===============================================================
+static void serialHelp() {
+  Serial.println(F("Commands:\n"
+    " status                  network, time, rtc, heap\n"
+    " config                  print stored configuration\n"
+    " scan                    list WiFi networks\n"
+    " wifi <ssid> <password>  store network and reconnect\n"
+    " ap                      open the access point\n"
+    " color fg|bg|night RRGGBB\n"
+    " bright 0-100            brightness in percent\n"
+    " order RGB|GRB|BRG       LED color order (restarts)\n"
+    " name <name>             clock name (restarts)\n"
+    " night HH:MM HH:MM       night start and stop\n"
+    " timeserver <host>\n"
+    " mqtt <host>\n"
+    " time                    show time\n"
+    " settime YYYY-MM-DD HH:MM[:SS]  local time\n"
+    " ntp                     sync with the time server now\n"
+    " rtc                     I2C scan and RTC state\n"
+    " leds                    run the LED test\n"
+    " restart | factory       reboot | reset config and reboot"));
+}
 
-  // Has to be a one liner since data might be written from somewhere else
-  for (int i = 0; i < MAX_CLIENTS; i++) {
-    if (client[i].connected()) client[i].println(_log);
+static void serialStatus() {
+  Serial.printf("Network: %s, apMode %d, ip %s, rssi %d\n", Network::connected ? "up" : "down", Network::apMode,
+                Network::localIP().toString().c_str(), WiFi.RSSI());
+  Serial.printf("Time: %s (valid %d)\n", myTime.timeStr(), myTime.valid());
+  Serial.printf("RTC: %s", rtc.connected ? "connected" : "not found");
+  if (rtc.connected) Serial.printf(", lost %d, %s", rtc.lost, rtc.timeStr());
+  Serial.printf("\nMQTT: %s\n", mqttClient.connected() ? "connected" : "disconnected");
+  Serial.printf("Heap: %u free, uptime %lu s\n", (unsigned)ESP.getFreeHeap(), millis() / 1000);
+}
+
+static void serialScan() {
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    Serial.printf("%-32s rssi %d ch %d enc %d %s\n", WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i),
+                  (int)WiFi.encryptionType(i), WiFi.BSSIDstr(i).c_str());
+  }
+  WiFi.scanDelete();
+}
+
+static void serialRtc() {
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) Serial.printf("I2C device at 0x%02X%s\n", addr, addr == 0x68 ? " (DS3231)" : "");
+  }
+  bool ok = rtc.init();
+  Serial.printf("RTC init: %s\n", ok ? "ok" : "failed");
+}
+
+static void runCommand(char * line) {
+  char * cmd = strtok(line, " ");
+  if (cmd == NULL) return;
+  char * a1 = strtok(NULL, " ");
+  char * a2 = strtok(NULL, "");
+  CRGB color;
+
+  if (!strcmp(cmd, "help")) serialHelp();
+  else if (!strcmp(cmd, "status")) serialStatus();
+  else if (!strcmp(cmd, "config")) printConfig();
+  else if (!strcmp(cmd, "scan")) serialScan();
+  else if (!strcmp(cmd, "rtc")) serialRtc();
+  else if (!strcmp(cmd, "time")) Serial.printf("%s\n", myTime.timeStr());
+  else if (!strcmp(cmd, "ntp")) Serial.printf("NTP: %s\n", myTime.updateNTPTime() ? "ok" : "failed");
+  else if (!strcmp(cmd, "leds")) testLEDs(), updateDisplay();
+  else if (!strcmp(cmd, "ap")) Network::setupAP();
+  else if (!strcmp(cmd, "restart")) scheduleRestart();
+  else if (!strcmp(cmd, "factory")) {
+    conf.makeDefault(false);
+    conf.store();
+    scheduleRestart();
+  } else if (!strcmp(cmd, "wifi") && a1 != NULL) {
+    const char * pwd = a2 != NULL ? a2 : "";
+    if (strlen(a1) >= MAX_NETWORK_LEN || strlen(pwd) >= MAX_PWD_LEN) Serial.println(F("SSID or password too long"));
+    else {
+      conf.setNetwork(a1, pwd);
+      Network::checkNetwork();
+    }
+  } else if (!strcmp(cmd, "color") && a1 != NULL && a2 != NULL && hexToCRGB(a2, color)) {
+    if (!strcmp(a1, "fg")) conf.myConf.fgColor = color;
+    else if (!strcmp(a1, "bg")) conf.myConf.bgColor = color;
+    else if (!strcmp(a1, "night")) conf.myConf.nightColor = color;
+    else { Serial.println(F("use fg, bg or night")); return; }
+    conf.store();
+    updateDisplay();
+  } else if (!strcmp(cmd, "bright") && a1 != NULL) {
+    conf.myConf.brightness = (uint8_t)((constrain(atoi(a1), 0, 100) * 255 + 50) / 100);
+    FastLED.setBrightness(conf.myConf.brightness);
+    conf.store();
+    updateDisplay();
+  } else if (!strcmp(cmd, "order") && a1 != NULL) {
+    if (!strcmp(a1, "RGB")) conf.myConf.colorOrder = ORDER_VALUE_RGB;
+    else if (!strcmp(a1, "GRB")) conf.myConf.colorOrder = ORDER_VALUE_GRB;
+    else if (!strcmp(a1, "BRG")) conf.myConf.colorOrder = ORDER_VALUE_BRG;
+    else { Serial.println(F("use RGB, GRB or BRG")); return; }
+    conf.store();
+    scheduleRestart();
+  } else if (!strcmp(cmd, "name") && a1 != NULL && validName(a1)) {
+    conf.setName(a1);
+    scheduleRestart();
+  } else if (!strcmp(cmd, "night") && a1 != NULL && a2 != NULL) {
+    uint32_t start, stop;
+    if (parseTimeOfDay(a1, start) && parseTimeOfDay(a2, stop)) {
+      conf.myConf.secondsNightStart = start;
+      conf.myConf.secondsNightStop = stop;
+      conf.store();
+      updateDisplay();
+    } else Serial.println(F("use HH:MM HH:MM"));
+  } else if (!strcmp(cmd, "timeserver") && a1 != NULL && strlen(a1) < MAX_DNS_LEN) {
+    conf.setTimeServerAddress(a1);
+  } else if (!strcmp(cmd, "mqtt") && a1 != NULL && strlen(a1) < MAX_DNS_LEN) {
+    conf.setMQTTServer(a1, 1883, "", "");
+    mqttClient.disconnect();
+    mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
+  } else if (!strcmp(cmd, "settime") && a1 != NULL && a2 != NULL) {
+    unsigned y, mo, d, h, mi, sec = 0;
+    if (sscanf(a1, "%u-%u-%u", &y, &mo, &d) == 3 && sscanf(a2, "%u:%u:%u", &h, &mi, &sec) >= 2 &&
+        y >= 2018 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h < 24 && mi < 60 && sec < 60) {
+      myTime.setTime(DateTime(y, mo, d, h, mi, sec));
+      updateDisplay();
+    } else Serial.println(F("use YYYY-MM-DD HH:MM[:SS]"));
+  } else {
+    Serial.println(F("unknown or incomplete command, try help"));
+    return;
+  }
+  Serial.println(F("ok"));
+}
+
+void handleSerial() {
+  static char buf[128];
+  static size_t len = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (len > 0) {
+        buf[len] = '\0';
+        len = 0;
+        runCommand(buf);
+      }
+    } else if (len < sizeof(buf) - 1) {
+      buf[len++] = c;
+    }
   }
 }
