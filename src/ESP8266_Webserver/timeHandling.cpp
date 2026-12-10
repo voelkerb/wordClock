@@ -154,7 +154,9 @@ bool TimeHandler::_getTimeNTP() {
       Serial.printf("No NTP response\n");
       return false;
     }
-    yield();
+    // yield() alone does not reset the soft WDT, this loop may follow other blocking calls
+    ESP.wdtFeed();
+    delay(1);
     cb = _udpNtp.parsePacket();
   }
 

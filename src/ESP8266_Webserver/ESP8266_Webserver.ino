@@ -102,18 +102,52 @@ void initLEDs() {
   }
 }
 
+// Wipe colors in LED by LED: switching all LEDs at once causes a current step that can brown out the ESP
 void testLEDs() {
   const CRGB colors[] = {CRGB(50, 0, 0), CRGB(0, 50, 0), CRGB(0, 0, 50), CRGB(50, 50, 50)};
   for (const CRGB& c : colors) {
-    fill_solid(leds, NUM_LEDS_ALL, c);
-    FastLED.show();
-    delay(150);
+    for (int i = 0; i < NUM_LEDS_ALL; i++) {
+      leds[i] = c;
+      FastLED.show();
+      delayMicroseconds(200);
+    }
+    delay(100);
   }
+}
+
+// Boot loop guard: count fast consecutive resets in RTC memory (survives resets, not power loss)
+#define BOOT_MAGIC 0xC10C7A0Eu
+#define SAFE_MODE_BOOTS 3
+#define BOOT_OK_MS 300000
+struct BootInfo { uint32_t magic; uint32_t count; };
+BootInfo bootInfo;
+bool safeMode = false;
+bool bootMarkedOk = false;
+
+void checkBootLoop() {
+  ESP.rtcUserMemoryRead(64, (uint32_t*)&bootInfo, sizeof(bootInfo));
+  if (bootInfo.magic != BOOT_MAGIC || ESP.getResetInfoPtr()->reason == REASON_DEFAULT_RST) {
+    bootInfo.magic = BOOT_MAGIC;
+    bootInfo.count = 0;
+  }
+  bootInfo.count++;
+  ESP.rtcUserMemoryWrite(64, (uint32_t*)&bootInfo, sizeof(bootInfo));
+  safeMode = bootInfo.count > SAFE_MODE_BOOTS;
+}
+
+void markBootOk() {
+  if (bootMarkedOk || millis() < BOOT_OK_MS) return;
+  bootMarkedOk = true;
+  bootInfo.count = 0;
+  ESP.rtcUserMemoryWrite(64, (uint32_t*)&bootInfo, sizeof(bootInfo));
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);
+  checkBootLoop();
+  mylog("Reset: %s, boot %lu%s", ESP.getResetReason().c_str(), (unsigned long)bootInfo.count, safeMode ? " -> SAFE MODE" : "");
+  if (ESP.getResetInfoPtr()->reason == REASON_EXCEPTION_RST) mylog("%s", ESP.getResetInfo().c_str());
   LittleFS.begin();
   conf.init();
   conf.load();
@@ -128,7 +162,8 @@ void setup() {
   }
   initLEDs();
   FastLED.setBrightness(conf.myConf.brightness);
-  testLEDs();
+  FastLED.setMaxPowerInVoltsAndMilliamps(5, 1500);
+  if (!safeMode) testLEDs();
 
   Network::init(conf.myConf.name, conf.myConf.SSID, conf.myConf.PWD, onWifiConnect, onWifiDisconnect, &mylog);
 
@@ -148,7 +183,9 @@ void setup() {
   webServer.begin();
 
   setupOTA();
-  pubClient.setTimeout(3000);
+  // PubSubClient busy-waits without yield for the broker answer: keep it well below the 3 s soft WDT
+  pubClient.setTimeout(1000);
+  mqttClient.setSocketTimeout(1);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
   updateDisplay();
@@ -164,8 +201,9 @@ void loop() {
   if (updating) return;
 
   if (restartAt != 0 && (long)(millis() - restartAt) >= 0) ESP.restart();
+  markBootOk();
 
-  handleMQTTConnect();
+  if (!safeMode) handleMQTTConnect();
   handleTCPClients();
   webServer.handleClient();
   handleSerial();
@@ -563,6 +601,8 @@ void handleMQTTConnect() {
   mqttTimer = millis();
 
   mqttClient.setServer(conf.myConf.mqttServer, conf.myConf.mqttPort);
+  mylog("MQTT connect to %s:%u", conf.myConf.mqttServer, conf.myConf.mqttPort);
+  ESP.wdtFeed();
   bool conn;
   if (strlen(conf.myConf.mqttUser) > 1 && strlen(conf.myConf.mqttPwd) > 1) {
     conn = mqttClient.connect(conf.myConf.name, conf.myConf.mqttUser, conf.myConf.mqttPwd);
@@ -573,7 +613,7 @@ void handleMQTTConnect() {
     mqttConnected = true;
     onMqttConnect();
   } else {
-    mylog("cannot connect to mqtt server %s", conf.myConf.mqttServer);
+    mylog("cannot connect to mqtt server %s, state %d", conf.myConf.mqttServer, mqttClient.state());
   }
 }
 
