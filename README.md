@@ -16,6 +16,11 @@ pio run -t uploadfs    # flash web page (LittleFS)
 ```
 After updating from the old SPIFFS/SDK version, flash the filesystem again and re-enter your WiFi settings (the stored config layout changed to allow full length SSIDs and passwords).
 
+Very old WS2812 LEDs (around 2012) can latch early when the WiFi interrupt delays the data stream, so every word appears shifted by one LED. Build those clocks with the `d1_mini_oldleds` environment. It detects disturbed frames and resends them:
+```
+pio run -e d1_mini_oldleds -t upload
+```
+
 # Web Configuration
 If it is your first time configuring your clocktwo, it will open a password-free WiFi access point named _clocktwo_. 
 Connect to it via your PC or mobile.

@@ -1,6 +1,6 @@
 #include <Arduino.h>
 
-// Must be set before FastLED is included: keep interrupts (WiFi) alive while writing LEDs
+// Must be set before FastLED is included: no interrupts while writing LEDs (the WiFi NMI still fires)
 #ifndef FASTLED_ALLOW_INTERRUPTS
 #define FASTLED_ALLOW_INTERRUPTS 0
 #endif
@@ -22,6 +22,13 @@
 #include "DS3231_RTC.h"
 #include "timeHandling.h"
 #include "clocktwo_defines.h"
+
+// Build with -D ROBUST_WS2812 (env d1_mini_oldleds) for very old WS2812 that shift by one pixel
+#ifdef ROBUST_WS2812
+#include "RobustWS2812.h"
+#endif
+
+uint32_t ledFrameResends = 0;
 
 #define DATA_PIN D3
 #define OTA_PASSWORD "clocktwo"
@@ -95,11 +102,20 @@ void printConfig() {
 }
 
 void initLEDs() {
+#ifdef ROBUST_WS2812
+  // A FastLED controller registers itself on construction: only create the one in use
+  switch (conf.myConf.colorOrder) {
+    case ORDER_VALUE_GRB: FastLED.addLeds(new RobustWS2812<DATA_PIN, GRB>(), leds, NUM_LEDS_ALL); break;
+    case ORDER_VALUE_BRG: FastLED.addLeds(new RobustWS2812<DATA_PIN, BRG>(), leds, NUM_LEDS_ALL); break;
+    default:  FastLED.addLeds(new RobustWS2812<DATA_PIN, RGB>(), leds, NUM_LEDS_ALL); break;
+  }
+#else
   switch (conf.myConf.colorOrder) {
     case ORDER_VALUE_GRB: FastLED.addLeds<WS2812B, DATA_PIN, GRB>(leds, NUM_LEDS_ALL); break;
     case ORDER_VALUE_BRG: FastLED.addLeds<WS2812B, DATA_PIN, BRG>(leds, NUM_LEDS_ALL); break;
     default:  FastLED.addLeds<WS2812B, DATA_PIN, RGB>(leds, NUM_LEDS_ALL); break;
   }
+#endif
 }
 
 // Wipe colors in LED by LED: switching all LEDs at once causes a current step that can brown out the ESP
@@ -476,6 +492,11 @@ void updateDisplay() {
   setWord(hourWord);
 
   FastLED.show();
+  static uint32_t loggedResends = 0;
+  if (ledFrameResends != loggedResends) {
+    loggedResends = ledFrameResends;
+    mylog("LED frame resends: %lu", (unsigned long)ledFrameResends);
+  }
 }
 
 void ntpUpdated() {
@@ -780,6 +801,7 @@ static void serialStatus() {
   if (rtc.connected) Serial.printf(", lost %d, %s", rtc.lost, rtc.timeStr());
   Serial.printf("\nMQTT: %s\n", mqttClient.connected() ? "connected" : "disconnected");
   Serial.printf("Heap: %u free, uptime %lu s\n", (unsigned)ESP.getFreeHeap(), millis() / 1000);
+  Serial.printf("LED frame resends: %lu\n", (unsigned long)ledFrameResends);
 }
 
 static void serialScan() {
