@@ -1,173 +1,82 @@
 <!DOCTYPE html>
-<html>
-    <head>
-        <title>Clocktwo Web Server</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <link rel="icon" href="data:,">
-        <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css">
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/jscolor/2.0.4/jscolor.min.js"></script>
-        <script src="https://netdna.bootstrapcdn.com/bootstrap/3.0.0/js/bootstrap.min.js"></script>
-        
-        </script>
-        <style>
-        html{
-            height: 100%;
-        }
-        html, body {
-            background: #353535;
-        }
-        body {
-            width: 70%;
-            margin: 0 auto;
-            flex-direction: column;
-            min-height: 100%;
-            display: flex;
-        }
-        main {
-            flex: 1 1 auto;     /* 1 */
-            position: relative;
-            min-width: 200px;
-            max-width: 1000px;
-            margin: 0 auto;
-            z-index: 1;
-            width: 100%;        /* 2 */
-        }
-        h1, form legend {
-            font-family: 'Courier New', cursive;
-            text-shadow: 2px 2px 6px black;
-        }
-        button, h1, form legend, footer, output {
-            color: #d3d3d3;
-            text-align: center;
-        }
-        h1 {
-            font-size: 3rem;
-        }
-        form {
-            margin: 24px 0 0 0;
-        }
-        form legend {
-            font-size: 2em;
-        }
-        form fieldset {
-            margin: 0 0 12px;
-            padding: 8px;
-            border: 3px solid #ccc;
-        }
-        form label {
-            color: #d4d4d4;
-            float: left;
-            text-align: right;
-            padding-right: 10px;
-            width: 120px;
-        }
-        form label, form input {
-            margin: 0 0;
-        }
-        form input {
-            width: 100%;
-        }
-        td {
-            width: 100%;
-            padding-bottom:20px;
-        }
-        form span {
-            display: block;
-            overflow: hidden;
-            padding: 0 5px 0 0;
-        }
-        input[type="submit"], .toggle-buttons input:checked + label {
-            background-color: #478dff;
-            color: white;
-        }
-        footer {
-            margin-top: 10px;
-        }
-        .toggle-buttons input[type="radio"] {
-            visibility: hidden;
-        }
-        .toggle-buttons label {
-            border: 1px solid #ccc;
-            width: 33%;
-            text-align: center;
-            margin: 0 0 20px 0;
-            padding: 0px;
-        }
-        input:hover + label {
-            background: #ccc;
-        }
-
-        .together input {
-            position: absolute;
-            width: 1px;
-            height: 1px;
-            top: 0;
-            left: 0;
-        }
-
-
-
-
-        </style>
-    </head>
-    <body>
-
-        <header style="padding-top: 4%;">
-            <h1>ClockTwo Config</h1>
-        </header>
-        <main>
-            <form action="/general">
-                <fieldset>
-                    <legend>General</legend>
-                    <label for="Name">Name:</label><span><input type="text" placeholder="{{NAME}}" name="Name"/></span><br/>
-                    <label for="NightStart">Night Start:</label><span><input type="text" name="NightStart" placeholder="{{NIGHTSTART}}"/></span><br/>
-                    <label for="NightStop">Night Stop:</label><span><input type="text" name="NightStop" placeholder="{{NIGHTSTOP}}"/></span><br />
-                    <label for="Time">Time:</label><span><input type="datetime-local" name="Time" step="1" placeholder="2000-01-01T00:00:00"/></span><br/>
-                    <label for="TimeS">Time Server:</label><span><input type="text" name="TimeS" placeholder="{{TIMES}}"/></span><br/>
-                    <label for="MQTT">MQTT Server:</label><span><input type="text" name="MQTT" placeholder="{{MQTT}}"/></span><br/>
-                    <input type="submit" name="submit" href="#" value="Update"/>
-                </fieldset>
-            </form>
-            <form action="/wifi">
-                <fieldset>
-                    <legend>Network Configuration</legend>
-                    <label for="SSID">SSID:</label><span><input type="text" name="SSID" placeholder="{{SSID}}" required/></span><br/>
-                    <label for="PWD">PWD:</label><span><input type="password" name="PWD" minlength="8" required/></span><br/>
-                    <input type="submit" name="submit" href="#" value="Update"/>
-                </fieldset>
-            </form>
-            <form action="/color">
-                <fieldset>
-                    <legend>Color Configuration</legend>
-                    <label for="fgColor">Color:</label><span><input name="fgColor" value="{{FGCOLOR}}" class="jscolor {onFineChange:'update(this)'}" id="fgColor"></span><br/>
-                    <label for="bgColor">Back Color:</label><span><input name="bgColor" value="{{BGCOLOR}}" class="jscolor {onFineChange:'update(this)'}" id="bgColor"></span><br/>
-                    <label for="nightColor">Night Color:</label><span><input name="nightColor" value="{{NIGHTCOLOR}}" class="jscolor {onFineChange:'update(this)'}" id="nightColor"></span><br/>
-                    <label for="nightColor">Brightness:</label><span>
-                    <table>
-                        <tr>
-                            <td>
-                                <input name="brightness" type="range" value="{{BRIGHTNESS}}" min="0" max="100" oninput="document.getElementById('brightOut').value=this.value+'%'">
-                            </td>
-                            <td>
-                            <output id="brightOut">{{BRIGHTNESS}}%</output></td>
-                        </tr>
-                    </table></span>
-                    <label for="">Color Order:</label><span>
-                        <div class="toggle-buttons together">
-                            <input type="radio" id="c1" name="order" value="RGB"/>
-                            <label for="c1">RGB</label>
-                            <input type="radio" id="c2" name="order" value="GRB"/>
-                            <label for="c2">GRB</label>
-                            <input type="radio" id="c3" name="order" value="BRG"/>
-                            <label for="c3">BRG</label>
-                        </div>
-                    </span>
-                    <td><input type="submit" name="submit" href="#" value="Update"/>
-                </fieldset>
-            </form>
-        </main>
-        <footer>
-            <p>&copy;Copyright 2022 Benjamin V&ouml;lker. All rights reversed.</p>
-        </footer>
-    </body>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClockTwo</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#0e0f13;--card:#181a20;--line:#2a2d36;--fg:#e8e9ed;--dim:#8b8f9c;--acc:#ffb547;--in:#101217}
+@media(prefers-color-scheme:light){:root{--bg:#f2f3f6;--card:#fff;--line:#dcdee5;--fg:#1a1c22;--dim:#6b6f7b;--acc:#c77800;--in:#f6f7f9}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:520px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 16px 32px}
+h1{font-size:1.6rem;margin:12px 0 20px;letter-spacing:.02em}
+h1 b{color:var(--acc)}
+form{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:6px 16px 16px;margin-bottom:16px}
+h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);margin:14px 0 4px}
+label{display:block;font-size:.9rem;color:var(--dim);margin:12px 0 4px}
+input:not([type=radio]):not([type=color]):not([type=range]){width:100%;min-height:44px;padding:0 12px;font:inherit;color:var(--fg);background:var(--in);border:1px solid var(--line);border-radius:10px}
+input:focus-visible,button:focus-visible,.seg input:focus-visible+label{outline:2px solid var(--acc);outline-offset:2px}
+input[type=time],input[type=datetime-local]{-webkit-appearance:none;appearance:none;display:flex;align-items:center;min-width:0;max-width:100%;text-align:left}
+input::-webkit-date-and-time-value{text-align:left;margin:0;padding:0;min-height:0;line-height:42px;height:42px}
+input::-webkit-datetime-edit{padding:0;line-height:42px}
+input[type=color]{width:100%;height:44px;padding:3px;background:var(--in);border:1px solid var(--line);border-radius:10px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px}
+.row>div{min-width:0}
+.row3{grid-template-columns:repeat(3,minmax(0,1fr))}
+input[type=range]{width:100%;height:44px;accent-color:var(--acc)}
+.rng{display:flex;align-items:center;gap:12px}
+output{min-width:3.2em;text-align:right;font-variant-numeric:tabular-nums}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg input{position:absolute;opacity:0}
+.seg label{margin:0;min-height:44px;display:flex;align-items:center;justify-content:center;color:var(--fg);cursor:pointer}
+.seg input:checked+label{background:var(--acc);color:#111;font-weight:600}
+button{width:100%;min-height:48px;margin-top:18px;font:inherit;font-weight:600;color:#111;background:var(--acc);border:0;border-radius:12px;cursor:pointer}
+button:active{opacity:.8}
+footer{text-align:center;color:var(--dim);font-size:.8rem}
+</style>
+</head>
+<body>
+<main>
+<h1>Clock<b>Two</b></h1>
+<form action="/color" method="post">
+<h2>Colors</h2>
+<div class="row row3">
+<div><label for="fgColor">Words</label><input type="color" name="fgColor" id="fgColor" value="#{{FGCOLOR}}"></div>
+<div><label for="bgColor">Back</label><input type="color" name="bgColor" id="bgColor" value="#{{BGCOLOR}}"></div>
+<div><label for="nightColor">Night</label><input type="color" name="nightColor" id="nightColor" value="#{{NIGHTCOLOR}}"></div>
+</div>
+<label for="brightness">Brightness</label>
+<div class="rng"><input name="brightness" id="brightness" type="range" min="0" max="100" value="{{BRIGHTNESS}}" oninput="o.value=this.value+'%'"><output id="o" for="brightness">{{BRIGHTNESS}}%</output></div>
+<label id="ol">Color order</label>
+<div class="seg" role="radiogroup" aria-labelledby="ol">
+<input type="radio" id="c1" name="order" value="RGB" {{ORDER_RGB}}><label for="c1">RGB</label>
+<input type="radio" id="c2" name="order" value="GRB" {{ORDER_GRB}}><label for="c2">GRB</label>
+<input type="radio" id="c3" name="order" value="BRG" {{ORDER_BRG}}><label for="c3">BRG</label>
+</div>
+<button>Save colors</button>
+</form>
+<form action="/general" method="post">
+<h2>General</h2>
+<label for="Name">Name</label><input type="text" name="Name" id="Name" placeholder="{{NAME}}" pattern="[A-Za-z0-9\-]+" maxlength="24" autocomplete="off">
+<div class="row">
+<div><label for="NightStart">Night start</label><input type="time" name="NightStart" id="NightStart" value="{{NIGHTSTART}}"></div>
+<div><label for="NightStop">Night stop</label><input type="time" name="NightStop" id="NightStop" value="{{NIGHTSTOP}}"></div>
+</div>
+<label for="Time">Set time</label><input type="datetime-local" name="Time" id="Time" step="1">
+<label for="TimeS">Time server</label><input type="text" name="TimeS" id="TimeS" maxlength="24" placeholder="{{TIMES}}">
+<label for="MQTT">MQTT server</label><input type="text" name="MQTT" id="MQTT" maxlength="24" placeholder="{{MQTT}}">
+<button>Save general</button>
+</form>
+<form action="/wifi" method="post">
+<h2>WiFi</h2>
+<label for="SSID">Network</label><input type="text" name="SSID" id="SSID" maxlength="32" placeholder="{{SSID}}" required>
+<label for="PWD">Password</label><input type="password" name="PWD" id="PWD" minlength="8" maxlength="63" autocomplete="current-password" required>
+<button>Save and reconnect</button>
+</form>
+<footer>&copy; 2022 Benjamin V&ouml;lker</footer>
+</main>
+</body>
 </html>
