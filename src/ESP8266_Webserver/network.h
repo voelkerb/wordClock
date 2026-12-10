@@ -10,60 +10,28 @@
 #ifndef NETWORK_h
 #define NETWORK_h
 
-// Ethernet stuff
-#if defined(ESP32)
-// Both to set bt to sleep
-#include <ETH.h>
-#include <esp_sleep.h>
-#include <esp_bt.h>
-// Wifi stuff
-#include <esp_wifi.h>
-// Wifi and TCP/UDP Server stuff
-#include <WiFi.h>
-#include <WiFiAP.h>
-#elif defined(ESP8266)
+#include <Arduino.h>
 #include <ESP8266WiFi.h>
-#include <WiFiClient.h>
-#include <Ticker.h> 
-#else 
-#error Not supported for this architecture!
-#endif
 
-// Logging and configuration stuff
-// #include <multiLogger.h>
-
-#if (ARDUINO >= 100)
-#include "Arduino.h"
-#else
-#include "WProgram.h"
-#endif
-// #define DEBUG_DEEP
 #define CHECK_PERIODE_MS 30000
 
+typedef void (*NetworkLogFunc)(const char * msg, ...);
+
 namespace Network {
+    // True if connected to a station or the access point is up
     extern bool connected;
+    // True if we run our own access point instead of being connected to a network
     extern bool apMode;
-    extern bool ethernet;
-    extern bool allowNetworkChange;
 
-    #if defined(ESP8266)
+    void init(const char * name, const char * SSID, const char * pwd,
+              void (*onConnect)(void), void (*onDisconnect)(void),
+              NetworkLogFunc logFunc = NULL);
+    // Call regularly from loop(), runs callbacks and the periodic network check
     void update();
-    #endif
-
-    void init(char * name, char * SSID, char * pwd);
-    void init(char * name, char * SSID, char * pwd, void (*onConnect)(void), void (*onDisconnect)(void), bool usingEthernet=false, void (*_logFunc)(const char * msg, ...)=NULL);
-    
-#ifdef _ETH_H_
-    void initPHY(uint8_t addr, uint8_t pwr, uint8_t mdc, uint8_t mdio, eth_phy_type_t type, eth_clock_mode_t clk_mode);
-#endif
-    char * getBSSID();
-    bool connect(char * network, char * pswd);
+    // Request a rescan of the networks as soon as possible (on next update())
+    void checkNetwork();
     void setupAP();
     IPAddress localIP();
-    void wifiEvent(WiFiEvent_t event);
-    void checkNetwork();
-
-    void scanNetwork();
 }
 
 #endif
