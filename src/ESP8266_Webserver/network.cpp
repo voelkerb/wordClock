@@ -28,6 +28,7 @@ namespace Network {
 
   static unsigned long connectTimer = 0;
   static bool recheck = false;
+  static bool forceJoin = false;
   static unsigned long attemptStart = 0;
   #define JOIN_TIMEOUT_MS 20000
 
@@ -87,6 +88,8 @@ namespace Network {
 
   void checkNetwork() {
     recheck = true;
+    // New credentials: join now even if someone is connected to our access point
+    forceJoin = true;
   }
 
   // Several access points can share one SSID (mesh, repeater): try each in turn
@@ -178,7 +181,8 @@ namespace Network {
     recheck = false;
     connectTimer = millis() + CHECK_PERIODE_MS;
     // Do not kick someone configuring the clock over our access point
-    if (apMode && WiFi.softAPgetStationNum() > 0) return;
+    if (apMode && WiFi.softAPgetStationNum() > 0 && !forceJoin) return;
+    forceJoin = false;
     scanAndConnect();
   }
 
