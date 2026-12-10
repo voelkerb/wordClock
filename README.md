@@ -6,6 +6,16 @@ An RGB word clock with built in web-server.
 <img src="/figures/clocktwo.JPG" width="400px">
 </p>
 
+# Build and Flash
+Uses [PlatformIO](https://platformio.org) with the ESP8266 Arduino core 3.x (`espressif8266` 4.x). Libraries are fetched automatically.
+
+```
+pio run                # build
+pio run -t upload      # flash firmware (D1 mini)
+pio run -t uploadfs    # flash web page (LittleFS)
+```
+After updating from the old SPIFFS/SDK version, flash the filesystem again and re-enter your WiFi settings (the stored config layout changed to allow full length SSIDs and passwords).
+
 # Web Configuration
 If it is your first time configuring your clocktwo, it will open a password-free WiFi access point named _clocktwo_. 
 Connect to it via your PC or mobile.
